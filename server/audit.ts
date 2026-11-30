@@ -188,6 +188,21 @@ function publicSnapshot(value: string | null) {
   return bookmark
 }
 
+export async function bookmarkHistory(db: Database, bookmarkId: string) {
+  const bookmark = await db.get<{ id: string }>('SELECT id FROM bookmarks WHERE id = ?', [bookmarkId])
+  if (!bookmark) throw new ApiError('这个书签不存在', 404)
+  const rows = await db.all<{ id: string; action: string; actorName: string; createdAt: string; beforeJson: string | null; afterJson: string | null }>(
+    `SELECT op.id,op.action,op.actor_name AS actorName,op.created_at AS createdAt,
+      changes.before_json AS beforeJson,changes.after_json AS afterJson
+     FROM operation_changes AS changes JOIN operations AS op ON op.id = changes.operation_id
+     WHERE changes.bookmark_id = ?
+     ORDER BY op.created_at DESC,op.rowid DESC`, [bookmarkId])
+  return { versions: rows.map(row => ({
+    id: row.id, action: row.action, actorName: row.actorName, createdAt: row.createdAt,
+    before: publicSnapshot(row.beforeJson), after: publicSnapshot(row.afterJson),
+  })) }
+}
+
 export async function operationDetail(db: Database, id: string) {
   const row = await db.get<SummaryRow & { revertReason: string | null }>(`SELECT ${summaryFields},${revertReason('op.id')} AS revertReason FROM operations op WHERE op.id = ?`, [id])
   if (!row) throw new ApiError('这条操作记录不存在', 404)
@@ -211,6 +226,18 @@ function restoreStatements(source: string, revertId: string): Statement[] {
       SELECT ?,favorites.user_id,favorites.bookmark_id,favorites.created_at FROM user_favorites favorites
       JOIN operation_changes changes ON changes.bookmark_id = favorites.bookmark_id
       WHERE changes.operation_id = ? AND changes.before_json IS NOT NULL`, params: [revertId, source] },
+    { sql: `INSERT INTO bookmark_comment_revert_stash (guard_id,id,bookmark_id,author_id,author_name,body,created_at)
+      SELECT ?,comments.id,comments.bookmark_id,comments.author_id,comments.author_name,comments.body,comments.created_at
+      FROM bookmark_comments comments JOIN operation_changes changes ON changes.bookmark_id = comments.bookmark_id
+      WHERE changes.operation_id = ? AND changes.before_json IS NOT NULL`, params: [revertId, source] },
+    { sql: `INSERT INTO bookmark_vote_revert_stash (guard_id,bookmark_id,user_id,vote)
+      SELECT ?,votes.bookmark_id,votes.user_id,votes.vote
+      FROM bookmark_votes votes JOIN operation_changes changes ON changes.bookmark_id = votes.bookmark_id
+      WHERE changes.operation_id = ? AND changes.before_json IS NOT NULL`, params: [revertId, source] },
+    { sql: `INSERT INTO bookmark_comment_like_revert_stash (guard_id,comment_id,user_id)
+      SELECT saved.guard_id,likes.comment_id,likes.user_id
+      FROM bookmark_comment_revert_stash saved JOIN bookmark_comment_likes likes ON likes.comment_id = saved.id
+      WHERE saved.guard_id = ?`, params: [revertId] },
     { sql: `INSERT INTO categories (id,name,icon,color,sort_order)
       SELECT category_id,json_extract(before_json,'$.name'),json_extract(before_json,'$.icon'),json_extract(before_json,'$.color'),json_extract(before_json,'$.sortOrder')
       FROM operation_category_changes WHERE operation_id = ? AND before_json IS NOT NULL
@@ -233,6 +260,14 @@ function restoreStatements(source: string, revertId: string): Statement[] {
       SELECT saved.user_id,saved.bookmark_id,saved.created_at FROM favorite_revert_stash saved
       JOIN bookmarks ON bookmarks.id = saved.bookmark_id WHERE saved.guard_id = ?
       AND (saved.user_id = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = saved.user_id))`, params: [revertId] },
+    { sql: `INSERT INTO bookmark_comments (id,bookmark_id,author_id,author_name,body,created_at)
+      SELECT saved.id,saved.bookmark_id,saved.author_id,saved.author_name,saved.body,saved.created_at
+      FROM bookmark_comment_revert_stash saved JOIN bookmarks ON bookmarks.id = saved.bookmark_id
+      WHERE saved.guard_id = ?`, params: [revertId] },
+    { sql: `INSERT INTO bookmark_votes (bookmark_id,user_id,vote)
+      SELECT bookmark_id,user_id,vote FROM bookmark_vote_revert_stash WHERE guard_id = ?`, params: [revertId] },
+    { sql: `INSERT INTO bookmark_comment_likes (comment_id,user_id)
+      SELECT comment_id,user_id FROM bookmark_comment_like_revert_stash WHERE guard_id = ?`, params: [revertId] },
     { sql: 'DELETE FROM bookmark_categories WHERE bookmark_id IN (SELECT bookmark_id FROM operation_changes WHERE operation_id = ?)', params: sourceParams },
     { sql: `INSERT INTO bookmark_categories (bookmark_id,category_id,pinned,position)
       SELECT oc.bookmark_id,category.value,EXISTS (SELECT 1 FROM json_each(oc.before_json,'$.pinnedCategoryIds') pin WHERE pin.value = category.value),CAST(category.key AS INTEGER)

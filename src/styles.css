@@ -566,7 +566,14 @@ button svg, a svg { flex-shrink: 0; }
 .authors-more:hover, .authors-more:focus-visible { background: #e1ead7; }
 .bookmark-folders { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .bookmark-folders .category-badge { max-width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.card-footer .click-count { flex-shrink: 0; }
+.bookmark-card .card-footer { gap: 8px; }
+.bookmark-card-stats, .bookmark-votes { display: flex; align-items: center; flex-shrink: 0; }
+.bookmark-card-stats { gap: 7px; margin-left: auto; }
+.bookmark-votes { gap: 2px; }
+.bookmark-votes .bookmark-vote { width: auto; height: 26px; gap: 3px; padding: 3px 4px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+.bookmark-votes .bookmark-vote svg { width: 13px; height: 13px; }
+.bookmark-votes .bookmark-vote[aria-pressed="true"] { color: #365c33; background: #e7efe0; }
+.bookmark-votes .bookmark-vote[aria-pressed="true"] svg { fill: #c8dcbc; }
 .settings-nav { margin-top: 5px; }
 .topbar-spacer { flex: 1; }
 .topbar-actions:has(.topbar-spacer) { flex: 1; }

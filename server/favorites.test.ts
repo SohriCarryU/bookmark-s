@@ -290,7 +290,7 @@ test('the 0008 upgrade preserves existing accounts and shared data, and favorite
     'SELECT * FROM bookmarks ORDER BY id',
     'SELECT * FROM bookmark_categories ORDER BY bookmark_id,position',
     'SELECT * FROM bookmark_tags ORDER BY bookmark_id,tag_id',
-    'SELECT * FROM users ORDER BY id',
+    'SELECT id,username,username_key,password_hash,role,can_add_bookmarks,session_version,created_at FROM users ORDER BY id',
   ]
   const preserved = queries.map(sql => old.prepare(sql).all())
   for (const bookmark of preserved[0]) bookmark.icon_url = null

@@ -186,6 +186,28 @@ test('no-op edits, pins and batches and failed changes do not create operation r
   assert.equal((await list(owner)).total, 1)
 })
 
+test('bookmark history returns only this bookmark’s version snapshots to users allowed to view operations', async t => {
+  const { db, request, login, account, mutate } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const member = await account(owner, 'history-reader')
+  const created = await mutate(owner, 'create', '/api/bookmarks', 'POST', input)
+  const id = created.result.bookmark.id as string
+  await mutate(owner, 'edit', `/api/bookmarks/${id}`, 'PATCH', { title: 'History title', description: input.description })
+  const response = await request(`/api/bookmarks/${id}/history`, 'GET', undefined, owner)
+  assert.equal(response.status, 200)
+  const history = await response.json() as { versions: Array<{ action: string; actorName: string; before: Bookmark | null; after: Bookmark | null }> }
+  assert.equal(history.versions.length, 2)
+  assert.deepEqual(history.versions.map(version => version.action), ['edit', 'create'])
+  assert.equal(history.versions[0].actorName, 'admin')
+  assert.equal(history.versions[0].before?.title, input.title)
+  assert.equal(history.versions[0].after?.title, 'History title')
+  assert.equal(history.versions[1].before, null)
+  assert.equal(history.versions[1].after?.id, id)
+  assert.equal((await request(`/api/bookmarks/${id}/history`, 'GET', undefined, member.cookie)).status, 403)
+  assert.equal((await request('/api/bookmarks/missing/history', 'GET', undefined, owner)).status, 404)
+})
+
 test('edit revert restores content, folders, pins and editor attribution while preserving newer clicks', async t => {
   const { db, request, login, account, detail, bookmark, mutate } = setup()
   t.after(() => db.close())

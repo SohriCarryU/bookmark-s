@@ -59,7 +59,7 @@ async function chooseTag(page: Page, name: string) {
 async function expectTitles(page: Page, titles: string[]) {
   await expect(page.locator('.bookmark-card')).toHaveCount(titles.length);
   for (const title of titles) {
-    await expect(page.getByRole('link', { name: `打开 ${title}（新标签页）`, exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: `查看 ${title} 的详情`, exact: true })).toBeVisible();
   }
 }
 

@@ -405,3 +405,149 @@ WHERE id = 'group-user'
   AND NOT EXISTS (SELECT 1 FROM json_each(permissions) WHERE value = 'pin_all_bookmarks');
 INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0012_group_site_permissions','1');
 `
+
+// Keep migrations/0013_bookmark_comments.sql in sync.
+export const bookmarkCommentsMigrationSql = `
+CREATE TABLE IF NOT EXISTS bookmark_comments (
+  id TEXT PRIMARY KEY,
+  bookmark_id TEXT NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  author_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmark_comments_bookmark
+  ON bookmark_comments(bookmark_id, created_at DESC, id DESC);
+
+-- Rollbacks recreate bookmark rows. Retain current comments during that transaction.
+CREATE TABLE IF NOT EXISTS bookmark_comment_revert_stash (
+  guard_id TEXT NOT NULL REFERENCES operation_guards(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  bookmark_id TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (guard_id, id)
+);
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0013_bookmark_comments','1');
+`
+
+// Keep migrations/0014_bookmark_comment_likes.sql in sync.
+export const bookmarkCommentLikesMigrationSql = `
+CREATE TABLE IF NOT EXISTS bookmark_comment_likes (
+  comment_id TEXT NOT NULL REFERENCES bookmark_comments(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  PRIMARY KEY (comment_id, user_id)
+);
+
+-- The environment owner can like comments without a row in users.
+CREATE INDEX IF NOT EXISTS bookmark_comment_likes_by_user ON bookmark_comment_likes(user_id);
+CREATE TRIGGER IF NOT EXISTS bookmark_comment_likes_on_user_delete AFTER DELETE ON users
+BEGIN
+  DELETE FROM bookmark_comment_likes WHERE user_id = OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS bookmark_comment_like_revert_stash (
+  guard_id TEXT NOT NULL,
+  comment_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  PRIMARY KEY (guard_id, comment_id, user_id),
+  FOREIGN KEY (guard_id, comment_id) REFERENCES bookmark_comment_revert_stash(guard_id, id) ON DELETE CASCADE
+);
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0014_bookmark_comment_likes','1');
+`
+
+// Keep migrations/0015_bookmark_votes.sql in sync.
+export const bookmarkVotesMigrationSql = `
+CREATE TABLE IF NOT EXISTS bookmark_votes (
+  bookmark_id TEXT NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  vote INTEGER NOT NULL CHECK (vote IN (-1, 1)),
+  PRIMARY KEY (bookmark_id, user_id)
+);
+
+-- The environment owner is a virtual account with no row in users.
+CREATE INDEX IF NOT EXISTS bookmark_votes_by_user ON bookmark_votes(user_id);
+CREATE TRIGGER IF NOT EXISTS bookmark_votes_on_user_delete AFTER DELETE ON users
+BEGIN
+  DELETE FROM bookmark_votes WHERE user_id = OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS bookmark_vote_revert_stash (
+  guard_id TEXT NOT NULL REFERENCES operation_guards(id) ON DELETE CASCADE,
+  bookmark_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  vote INTEGER NOT NULL,
+  PRIMARY KEY (guard_id, bookmark_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS operation_changes_by_bookmark ON operation_changes(bookmark_id, operation_id);
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0015_bookmark_votes','1');
+`
+
+// Keep migrations/0016_account_management.sql in sync.
+export const accountManagementMigrationSql = `
+ALTER TABLE users ADD COLUMN disabled_at TEXT;
+ALTER TABLE users ADD COLUMN last_login_at TEXT;
+
+CREATE TABLE IF NOT EXISTS account_admin_events (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL CHECK (scope IN ('user','group')),
+  action TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  target_name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS account_admin_events_by_scope ON account_admin_events(scope, created_at DESC, id DESC);
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0016_account_management','1');
+`
+
+// Keep migrations/0017_user_levels.sql in sync.
+export const userLevelsMigrationSql = `
+ALTER TABLE submissions ADD COLUMN submitter_id TEXT;
+
+-- Bind older recommendations only when their author was already this account.
+UPDATE submissions SET submitter_id = (
+  SELECT id FROM users WHERE username = submissions.created_by AND created_at <= submissions.created_at
+)
+WHERE created_by IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS submissions_by_submitter_status ON submissions(submitter_id,status,url);
+CREATE INDEX IF NOT EXISTS bookmark_comments_by_author ON bookmark_comments(author_id,bookmark_id,id);
+
+CREATE TABLE IF NOT EXISTS user_levels (
+  user_id TEXT PRIMARY KEY,
+  level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 3)
+);
+
+CREATE VIEW IF NOT EXISTS user_level_progress AS
+WITH accounts(id) AS (SELECT id FROM users UNION ALL SELECT 'owner'),
+metrics AS (
+  SELECT accounts.id AS user_id,
+    (SELECT COUNT(DISTINCT url) FROM submissions WHERE submitter_id = accounts.id AND status = 'approved') AS approved_sites,
+    (SELECT COUNT(*) FROM bookmark_comments comments JOIN bookmark_comment_likes likes ON likes.comment_id = comments.id
+      WHERE comments.author_id = accounts.id AND likes.user_id != accounts.id) AS comment_likes
+  FROM accounts
+)
+SELECT metrics.*, MAX(COALESCE(user_levels.level, 0), CASE
+  WHEN approved_sites >= 10 AND comment_likes >= 10 THEN 3
+  WHEN comment_likes >= 3 AND (approved_sites >= 3 OR user_levels.level >= 1) THEN 2
+  WHEN approved_sites >= 3 THEN 1
+  ELSE 0 END) AS level
+FROM metrics LEFT JOIN user_levels ON user_levels.user_id = metrics.user_id;
+
+INSERT OR IGNORE INTO user_levels (user_id,level) SELECT user_id,level FROM user_level_progress WHERE level > 0;
+
+CREATE TRIGGER IF NOT EXISTS user_levels_on_user_delete AFTER DELETE ON users
+BEGIN
+  DELETE FROM user_levels WHERE user_id = OLD.id;
+END;
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0017_user_levels','1');
+`

@@ -1,3 +1,8 @@
+import type { BookmarkRankings } from "../shared/bookmark-ranking";
+import type { LevelProgress } from "../shared/user-levels";
+import type { PermissionKey } from "../shared/permissions";
+export type { PermissionKey } from "../shared/permissions";
+
 export type Category = {
   id: string;
   name: string;
@@ -31,6 +36,15 @@ export type Bookmark = {
   createdBy: string | null;
   editedBy: string[];
 };
+export type BookmarkComment = {
+  id: string;
+  authorName: string;
+  body: string;
+  createdAt: string;
+  canDelete: boolean;
+  liked: boolean;
+  likeCount: number;
+};
 export type User = {
   id: string;
   username: string;
@@ -43,10 +57,6 @@ export type User = {
   groups?: UserGroup[];
   permissions?: PermissionKey[];
 };
-export type PermissionKey =
-  | "manage_users" | "manage_groups" | "manage_settings"
-  | "add_bookmarks" | "edit_bookmarks" | "delete_bookmarks" | "pin_category_bookmarks" | "pin_all_bookmarks"
-  | "manage_tags" | "manage_categories" | "review_submissions" | "view_operations";
 export type UserGroup = {
   id: string;
   name: string;
@@ -55,7 +65,15 @@ export type UserGroup = {
   isSystem: boolean;
   isDefault: boolean;
   memberCount?: number;
+  manageable?: boolean;
 };
+export type ManagedUser = User & {
+  createdAt: string | null;
+  lastLoginAt: string | null;
+  disabledAt: string | null;
+  manageable: boolean;
+};
+export type AssignableGroup = UserGroup & { assignable: boolean };
 export type SiteSettings = {
   siteMode: "public" | "private";
   /** @deprecated User capabilities are configured through user groups. */
@@ -84,7 +102,9 @@ export type Bootstrap = {
   categories: Category[];
   tags: TagCount[];
   bookmarks: Bookmark[];
+  bookmarkRankings?: BookmarkRankings;
   favoriteBookmarkIds: string[];
+  levelProgress?: LevelProgress;
   user: User | null;
   siteMode: "public" | "private";
   /** @deprecated User capabilities are configured through user groups. */
@@ -97,6 +117,7 @@ export type Bootstrap = {
   allowUserPinAllBookmarks?: boolean;
   cacheSiteIcons: boolean;
   canViewContent: boolean;
+  bookmarkSnapshotsEnabled?: boolean;
   stats: {
     totalBookmarks: number;
     totalClicks: number;
@@ -139,6 +160,14 @@ export type OperationDetail = {
   revertReason: string | null;
   tagChanges?: { before: Tag | null; after: Tag | null }[];
   categoryChanges?: { before: Category | null; after: Category | null }[];
+};
+export type BookmarkHistoryVersion = {
+  id: string;
+  action: string;
+  actorName: string;
+  createdAt: string;
+  before: OperationBookmark | null;
+  after: OperationBookmark | null;
 };
 export type OperationList = {
   operations: OperationSummary[];

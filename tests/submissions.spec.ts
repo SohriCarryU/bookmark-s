@@ -160,7 +160,7 @@ test('review opens a prefilled editor without publishing, and saves the administ
   await page.reload();
   await page.getByRole('textbox', { name: '搜索书签', exact: true }).fill(edited.title);
   await expect(page.locator('.bookmark-card')).toHaveCount(1);
-  await expect(page.getByRole('link', { name: `打开 ${edited.title}（新标签页）`, exact: true })).toHaveAttribute('href', edited.url);
+  await expect(page.getByRole('link', { name: `查看 ${edited.title} 的详情`, exact: true })).toHaveAttribute('href', edited.url);
   await page.getByRole('navigation', { name: '书签文件夹', exact: true }).getByRole('button', { name: /^设计灵感/ }).click();
   await expect(page.locator('.bookmark-card')).toHaveCount(0);
   await page.getByRole('navigation', { name: '书签文件夹', exact: true }).getByRole('button', { name: /^效率应用/ }).click();

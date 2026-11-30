@@ -1,54 +1,251 @@
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
-import { KeyRound, LoaderCircle, LockKeyhole, Plus, Search, ShieldCheck, Trash2, UserPlus, Users } from "lucide-react";
+import { useEffect, useState, useDeferredValue, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight, History, LoaderCircle, Plus, Search, ShieldCheck, UserPlus, Users } from "lucide-react";
 import { api, messageOf } from "./api";
-import { permissionKeys, permissionLabels, type PermissionKey } from "../shared/permissions";
-import type { User, UserGroup } from "./types";
+import { AccountDialog, CreateAccountDialog, DeleteGroupDialog, GroupDialog, formatAccountDate } from "./UserManagementForms";
+import { permissionLabels } from "../shared/permissions";
+import type { AssignableGroup, ManagedUser, User, UserGroup } from "./types";
 import "./settings.css";
+import "./user-management.css";
 
 type Notify = (message: string, error?: boolean) => void;
 type Capabilities = { users: boolean; groups: boolean };
+type Section = "accounts" | "groups" | "activity";
+type PageResult = { total: number; page: number; pageSize: number };
+type Directory = PageResult & {
+  users: ManagedUser[];
+  groups: AssignableGroup[];
+  summary: { users: number; suspended: number };
+};
+type AdminEvent = { id: string; scope: "user" | "group"; action: string; actorName: string; targetName: string; createdAt: string };
+type Activity = PageResult & { events: AdminEvent[] };
 
-function PermissionChecks({ value, onChange, disabled }: { value: PermissionKey[]; onChange: (items: PermissionKey[]) => void; disabled?: boolean }) {
-  return <div className="group-permission-grid">{permissionKeys.map((permission) => <label key={permission} className="group-permission-option"><input type="checkbox" checked={value.includes(permission)} disabled={disabled} onChange={(event) => onChange(event.target.checked ? [...value, permission] : value.filter((item) => item !== permission))} />{permissionLabels[permission]}</label>)}</div>;
+function useAdminData<T>(path: string, version: number) {
+  const [data, setData] = useState<T | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    void api<T>(path, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setData(result); })
+      .catch((reason: unknown) => { if (!controller.signal.aborted) setError(messageOf(reason)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [path, version, attempt]);
+  return { data, loading, error, retry: () => setAttempt((value) => value + 1) };
 }
 
-function GroupEditor({ group, onSaved, onCancel }: { group?: UserGroup; onSaved: (group: UserGroup, created: boolean) => void; onCancel: () => void }) {
-  const id = useId(); const systemDefaults = group?.id === "group-user"; const [name, setName] = useState(group?.name ?? ""); const [description, setDescription] = useState(group?.description ?? ""); const [permissions, setPermissions] = useState<PermissionKey[]>(group?.permissions ?? []); const [isDefault, setIsDefault] = useState(group?.isDefault ?? false); const [busy, setBusy] = useState(false); const [error, setError] = useState("");
-  async function submit(event: FormEvent) { event.preventDefault(); if (busy) return; setBusy(true); setError(""); try { const body = systemDefaults ? { permissions } : { name, description, permissions, isDefault }; const result = await api<{ group: UserGroup }>(group ? `/user-groups/${encodeURIComponent(group.id)}` : "/user-groups", { method: group ? "PATCH" : "POST", body: JSON.stringify(body) }); onSaved(result.group, !group); } catch (reason) { setError(messageOf(reason)); } finally { setBusy(false); } }
-  return <form className="group-editor" onSubmit={submit}>{systemDefaults ? <p className="settings-help">普通用户组会自动分配给新建用户；在此配置它默认拥有的功能权限。</p> : <><div className="group-editor-fields"><label className="form-field" htmlFor={`${id}-name`}>用户组名称<input id={`${id}-name`} value={name} onChange={(event) => setName(event.target.value)} required maxLength={40} disabled={busy} /></label><label className="form-field" htmlFor={`${id}-description`}>说明<input id={`${id}-description`} value={description} onChange={(event) => setDescription(event.target.value)} maxLength={160} disabled={busy} /></label></div></>}<fieldset className="group-permissions" disabled={busy}><legend>功能权限</legend><PermissionChecks value={permissions} onChange={setPermissions} /></fieldset>{!systemDefaults && <label className="group-default-option"><input type="checkbox" checked={isDefault} onChange={(event) => setIsDefault(event.target.checked)} />新建用户默认加入这个用户组</label>}{error && <p className="form-error">{error}</p>}<div className="users-inline-actions"><button type="button" className="secondary-button" onClick={onCancel} disabled={busy}>取消</button><button className="primary-button" disabled={busy}>{busy && <LoaderCircle className="spin" size={15} />}{group ? "保存用户组" : "创建用户组"}</button></div></form>;
+function ContentState({ loading, error, retry, children }: {
+  loading: boolean; error: string; retry: () => void; children: ReactNode;
+}) {
+  if (error) return <div className="users-empty-state"><p role="alert" className="form-error">{error}</p>
+    <button className="secondary-button" type="button" onClick={retry}>重新加载</button></div>;
+  if (loading) return <div className="settings-list-status" role="status"><LoaderCircle size={17} className="spin" />正在加载…</div>;
+  return children;
 }
 
-function UserAccount({ user, groups, isCurrent, onUpdated, onDeleted }: { user: User; groups: UserGroup[]; isCurrent: boolean; onUpdated: (user: User, note: string) => Promise<void>; onDeleted: (user: User) => void }) {
-  const id = useId(); const userGroups = user.groups ?? []; const [panel, setPanel] = useState<"groups" | "password" | "delete" | null>(null); const [selected, setSelected] = useState(userGroups.map((group) => group.id)); const [busy, setBusy] = useState<"groups" | "password" | "delete" | null>(null); const [error, setError] = useState("");
-  useEffect(() => setSelected((user.groups ?? []).map((group) => group.id)), [user.groups]);
-  async function updateGroups(event: FormEvent) { event.preventDefault(); if (busy || user.isOwner) return; setBusy("groups"); try { const result = await api<{ user: User }>(`/users/${encodeURIComponent(user.id)}`, { method: "PATCH", body: JSON.stringify({ groupIds: selected }) }); setPanel(null); await onUpdated(result.user, `已更新 ${user.username} 的用户组`); } catch (reason) { setError(messageOf(reason)); } finally { setBusy(null); } }
-  async function reset(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (busy) return; setBusy("password"); try { const result = await api<{ user: User }>(`/users/${encodeURIComponent(user.id)}`, { method: "PATCH", body: JSON.stringify({ password: String(new FormData(event.currentTarget).get("password") ?? "") }) }); setPanel(null); await onUpdated(result.user, `已重置 ${user.username} 的密码`); } catch (reason) { setError(messageOf(reason)); } finally { setBusy(null); } }
-  async function remove() { if (busy) return; setBusy("delete"); try { await api(`/users/${encodeURIComponent(user.id)}`, { method: "DELETE" }); onDeleted(user); } catch (reason) { setError(messageOf(reason)); } finally { setBusy(null); } }
-  return <article className="users-account"><div className="users-account-main users-account-groups"><div className="settings-user-identity"><span className="settings-user-avatar">{user.isOwner ? <ShieldCheck size={19} /> : Array.from(user.username)[0]?.toUpperCase()}</span><div><div className="settings-user-name"><strong>{user.username}</strong>{isCurrent && <span className="settings-badge">当前账号</span>}</div><p>{user.isOwner ? "初始管理员" : userGroups.map((group) => group.name).join("、") || "未分组"}</p></div></div><div className="user-group-badges">{userGroups.map((group) => <span key={group.id} className="settings-badge">{group.name}</span>)}</div><div className="users-account-actions">{user.isOwner ? <span className="settings-owner-note"><LockKeyhole size={13} />初始管理员不可修改</span> : <><button type="button" className="secondary-button" onClick={() => setPanel(panel === "groups" ? null : "groups")} disabled={!!busy}><Users size={14} />用户组</button><button type="button" className="secondary-button" onClick={() => setPanel(panel === "password" ? null : "password")} disabled={!!busy}><KeyRound size={14} />重置密码</button>{!isCurrent && <button type="button" className="danger-button" onClick={() => setPanel(panel === "delete" ? null : "delete")} disabled={!!busy}><Trash2 size={14} />删除</button>}</>}</div></div>
-    {panel === "groups" && <form className="users-inline-panel" onSubmit={updateGroups}><h3>编辑 {user.username} 的用户组</h3><p>一个用户可以加入多个用户组，权限会自动合并。</p><GroupChoices groups={groups} selected={selected} setSelected={setSelected} disabled={!!busy} /><div className="users-inline-actions"><button type="button" className="secondary-button" onClick={() => setPanel(null)}>取消</button><button className="primary-button" disabled={!!busy || !selected.length}>{busy === "groups" && <LoaderCircle className="spin" size={15} />}保存用户组</button></div></form>}
-    {panel === "password" && <form className="users-inline-panel" onSubmit={reset}><h3>重置 {user.username} 的密码</h3><label className="form-field" htmlFor={`${id}-password`}>新密码<input id={`${id}-password`} name="password" type="password" required minLength={10} maxLength={256} disabled={!!busy} /></label><div className="users-inline-actions"><button type="button" className="secondary-button" onClick={() => setPanel(null)}>取消</button><button className="primary-button" disabled={!!busy}>确认重置密码</button></div></form>}
-    {panel === "delete" && <div className="users-inline-panel users-delete-panel"><h3>删除账号 {user.username}？</h3><p>此操作无法撤销，已添加的书签与署名会保留。</p><div className="users-inline-actions"><button type="button" className="secondary-button" onClick={() => setPanel(null)}>取消</button><button type="button" className="danger-button" onClick={() => void remove()} disabled={!!busy}>确认删除账号</button></div></div>}
-    {error && <p className="form-error users-account-error">{error}</p>}</article>;
+function DirectoryPagination({ result, loading, onPage }: { result: PageResult; loading: boolean; onPage: (page: number) => void }) {
+  const pages = Math.max(1, Math.ceil(result.total / result.pageSize));
+  return <div className="users-pagination">
+    <span>共 {result.total} 条</span>
+    {pages > 1 && <nav aria-label="管理列表分页">
+      <button type="button" className="icon-button" aria-label="上一页" disabled={loading || result.page === 1}
+        onClick={() => onPage(result.page - 1)}><ChevronLeft size={16} /></button>
+      <span aria-live="polite">{result.page} / {pages}</span>
+      <button type="button" className="icon-button" aria-label="下一页" disabled={loading || result.page === pages}
+        onClick={() => onPage(result.page + 1)}><ChevronRight size={16} /></button>
+    </nav>}
+  </div>;
 }
 
-function GroupChoices({ groups, selected, setSelected, disabled }: { groups: UserGroup[]; selected: string[]; setSelected: (items: string[]) => void; disabled?: boolean }) { return <div className="user-group-checks">{groups.map((group) => <label key={group.id}><input type="checkbox" checked={selected.includes(group.id)} disabled={disabled} onChange={(event) => setSelected(event.target.checked ? [...selected, group.id] : selected.filter((item) => item !== group.id))} /><span><strong>{group.name}</strong><small>{group.description || "未填写说明"}</small></span></label>)}</div>; }
-
-function CreateUser({ groups, disabled, onCreated }: { groups: UserGroup[]; disabled: boolean; onCreated: (user: User) => void }) {
-  const id = useId(); const defaults = groups.filter((group) => group.isDefault).map((group) => group.id); const [selected, setSelected] = useState(defaults); const [busy, setBusy] = useState(false); const [error, setError] = useState(""); useEffect(() => setSelected(defaults), [groups]);
-  async function create(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (busy) return; const form = event.currentTarget; setBusy(true); try { const fields = new FormData(form); const result = await api<{ user: User }>("/users", { method: "POST", body: JSON.stringify({ username: String(fields.get("username") ?? ""), password: String(fields.get("password") ?? ""), groupIds: selected }) }); form.reset(); setSelected(defaults); onCreated(result.user); } catch (reason) { setError(messageOf(reason)); } finally { setBusy(false); } }
-  return <section className="settings-card" aria-label="创建用户"><div className="settings-card-heading"><span className="settings-section-icon"><UserPlus size={19} /></span><div><h2>创建用户</h2><p>用户可加入多个用户组，最终权限取并集。</p></div></div><form className="settings-create-form" onSubmit={create}><div className="settings-create-fields"><label className="form-field" htmlFor={`${id}-username`}>用户名<input id={`${id}-username`} name="username" required maxLength={40} disabled={busy} /></label><label className="form-field" htmlFor={`${id}-password`}>初始密码<input id={`${id}-password`} name="password" type="password" required minLength={10} maxLength={256} disabled={busy} /></label></div><fieldset className="user-group-fieldset" disabled={disabled || busy}><legend>用户组</legend><GroupChoices groups={groups} selected={selected} setSelected={setSelected} /></fieldset>{error && <p className="form-error">{error}</p>}<div className="settings-form-footer"><button className="primary-button" disabled={disabled || busy || !selected.length}>{busy && <LoaderCircle className="spin" size={15} />}创建账号</button></div></form></section>;
+function Accounts({ currentUser, initialGroup, version, onSaved }: {
+  currentUser: User; initialGroup: string; version: number; onSaved: Notify;
+}) {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [group, setGroup] = useState(initialGroup);
+  const [sort, setSort] = useState("name");
+  const [page, setPage] = useState(1);
+  const [dialog, setDialog] = useState<ManagedUser | "create" | null>(null);
+  const q = useDeferredValue(search);
+  const params = new URLSearchParams({ q, status, group, sort, page: String(page) });
+  const directory = useAdminData<Directory>("/users/directory?" + params.toString(), version);
+  const { data } = directory;
+  const summary = data?.summary;
+  const canCreate = data?.groups.some((item) => item.assignable);
+  function saved(note: string) {
+    setDialog(null);
+    onSaved(note);
+  }
+  return <>
+    {summary && <dl className="users-summary">
+      <div><dt>全部账号</dt><dd>{summary.users}</dd></div>
+      <div><dt>正常</dt><dd>{summary.users - summary.suspended}</dd></div>
+      <div><dt>已停用</dt><dd>{summary.suspended}</dd></div>
+    </dl>}
+    <section className="settings-card users-directory-card" aria-labelledby="users-directory-heading">
+      <div className="users-section-heading">
+        <h2 id="users-directory-heading">账号列表</h2>
+        <button type="button" className="primary-button" onClick={() => setDialog("create")} disabled={!canCreate}>
+          <UserPlus size={16} />创建用户
+        </button>
+      </div>
+      <div className="users-directory-filters">
+        <label className="form-field">搜索用户名
+          <span className="users-search-input"><Search size={15} />
+            <input type="search" value={search} maxLength={100} placeholder="输入用户名"
+              onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+          </span>
+        </label>
+        <label className="form-field">筛选用户组
+          <select value={group} onChange={(event) => { setGroup(event.target.value); setPage(1); }}>
+            <option value="">全部用户组</option>
+            {data?.groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>
+        <label className="form-field">账号状态
+          <select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+            <option value="">全部状态</option><option value="active">正常</option><option value="suspended">已停用</option>
+          </select>
+        </label>
+        <label className="form-field">排序
+          <select value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}>
+            <option value="name">用户名</option><option value="recent">最近创建</option><option value="login">最近登录</option>
+          </select>
+        </label>
+      </div>
+      <ContentState {...directory} loading={directory.loading && !data}>
+        <div aria-busy={directory.loading}>
+          {data?.users.length ? <div className="users-directory-list">
+            <div className="users-directory-labels" aria-hidden="true"><span>账号</span><span>用户组</span><span>状态</span><span>最近登录</span><span>操作</span></div>
+            {data.users.map((user) => <article className="users-account users-directory-row" key={user.id}>
+              <div className="settings-user-identity">
+                <span className="settings-user-avatar" aria-hidden="true">{user.isOwner ? <ShieldCheck size={18} /> : Array.from(user.username)[0]?.toUpperCase()}</span>
+                <div className="settings-user-name"><strong>{user.username}</strong>
+                  {user.id === currentUser.id && <span className="settings-badge">当前账号</span>}
+                </div>
+              </div>
+              <div className="users-directory-groups">
+                {user.isOwner ? <span className="settings-badge">初始管理员</span>
+                  : (user.groups ?? []).map((entry) => <span className="settings-badge" key={entry.id}>{entry.name}</span>)}
+              </div>
+              <span className={user.disabledAt ? "users-status suspended" : "users-status"}>{user.disabledAt ? "已停用" : "正常"}</span>
+              <span className="users-last-login">{user.lastLoginAt ? formatAccountDate(user.lastLoginAt) : "暂无记录"}</span>
+              <button type="button" className="secondary-button users-open-account" onClick={() => setDialog(user)}
+                aria-label={(user.manageable ? "管理 " : "查看 ") + user.username}>{user.manageable ? "管理" : "查看"}</button>
+            </article>)}
+          </div> : <div className="users-empty-state"><Search size={21} /><strong>没有符合条件的账号</strong></div>}
+          {data && <DirectoryPagination result={data} loading={directory.loading} onPage={setPage} />}
+        </div>
+      </ContentState>
+    </section>
+    {dialog === "create" && <CreateAccountDialog groups={data?.groups ?? []} onClose={() => setDialog(null)} onSaved={saved} />}
+    {dialog && dialog !== "create" && <AccountDialog user={dialog} groups={data?.groups ?? []} onClose={() => setDialog(null)} onSaved={saved} />}
+  </>;
 }
 
-export default function UsersPage({ currentUser, capabilities, onChanged, onNotify }: { currentUser: User; capabilities: Capabilities; onChanged: () => Promise<void>; onNotify: Notify }) {
-  const id = useId(); const [users, setUsers] = useState<User[]>([]); const [groups, setGroups] = useState<UserGroup[]>([]); const [loading, setLoading] = useState(true); const [error, setError] = useState(""); const [query, setQuery] = useState(""); const [filter, setFilter] = useState("all"); const [editing, setEditing] = useState<UserGroup | null | undefined>(undefined);
-  const load = useCallback(async (signal?: AbortSignal) => { setLoading(true); setError(""); try { const [nextUsers, nextGroups] = await Promise.all([capabilities.users ? api<{ users: User[] }>("/users", { signal }) : Promise.resolve({ users: [] }), capabilities.groups ? api<{ groups: UserGroup[] }>("/user-groups", { signal }) : Promise.resolve({ groups: [] })]); if (!signal?.aborted) { setUsers(nextUsers.users); setGroups(nextGroups.groups); } } catch (reason) { if (!signal?.aborted) setError(messageOf(reason)); } finally { if (!signal?.aborted) setLoading(false); } }, [capabilities]);
-  useEffect(() => { const controller = new AbortController(); void load(controller.signal); return () => controller.abort(); }, [load]);
-  const visible = useMemo(() => users.filter((user) => user.username.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) && (filter === "all" || (user.groups ?? []).some((group) => group.id === filter))), [users, query, filter]);
-  async function userUpdated(user: User, note: string) { setUsers((items) => items.map((item) => item.id === user.id ? user : item)); onNotify(note); try { await onChanged(); } catch (reason) { onNotify(`修改已保存，但刷新页面数据失败：${messageOf(reason)}`, true); } }
-  function groupSaved(group: UserGroup, created: boolean) { setGroups((items) => created ? [...items, group] : items.map((item) => item.id === group.id ? group : item)); setEditing(undefined); onNotify(created ? `已创建用户组 ${group.name}` : `已保存用户组 ${group.name}`); void load(); }
-  async function deleteGroup(group: UserGroup) { if (!window.confirm(`删除用户组“${group.name}”？`)) return; try { await api(`/user-groups/${encodeURIComponent(group.id)}`, { method: "DELETE" }); onNotify(`已删除用户组 ${group.name}`); void load(); } catch (reason) { onNotify(messageOf(reason), true); } }
-  return <div className="settings-page users-page"><header className="settings-page-heading"><span className="settings-heading-icon"><Users size={24} /></span><div><h1>用户管理</h1><p>通过用户组分配功能权限；一个用户可以加入多个用户组。</p></div></header>
-    {capabilities.groups && <section className="settings-card user-groups-card"><div className="settings-card-heading"><span className="settings-section-icon"><ShieldCheck size={19} /></span><div><h2>用户组与权限</h2><p>权限会按用户所属的全部用户组合并。可在普通用户组中配置默认用户权限。</p></div>{editing === undefined && <button type="button" className="primary-button" onClick={() => setEditing(null)}><Plus size={15} />创建用户组</button>}</div>{editing !== undefined && <GroupEditor group={editing ?? undefined} onSaved={groupSaved} onCancel={() => setEditing(undefined)} />}{!loading && !error && <div className="user-group-list">{groups.map((group) => <article className="user-group-row" key={group.id}><div><div className="user-group-name"><strong>{group.name}</strong>{group.isSystem && <span className="settings-badge">系统</span>}{group.isDefault && <span className="settings-badge">默认</span>}</div><p>{group.description || "未填写说明"}</p><small>{group.permissions.length ? group.permissions.slice(0, 3).map((permission) => permissionLabels[permission]).join("、") + (group.permissions.length > 3 ? ` 等 ${group.permissions.length} 项` : "") : "无额外功能权限"}</small></div><div className="user-group-meta"><span>{group.memberCount ?? 0} 位成员</span>{(!group.isSystem || group.id === "group-user") && <div><button type="button" className="secondary-button" onClick={() => setEditing(group)}>编辑</button>{!group.isSystem && <button type="button" className="danger-button" onClick={() => void deleteGroup(group)}>删除</button>}</div>}</div></article>)}</div>}</section>}
-    {capabilities.users && <><section className="settings-card"><div className="settings-card-heading"><span className="settings-section-icon"><Users size={19} /></span><div><h2>用户列表 {!loading && !error && <span className="settings-badge">{users.length} 位</span>}</h2><p>初始管理员不可修改；当前登录账号不可删除。</p></div></div><div className="users-filters"><div className="form-field users-search-field"><label htmlFor={`${id}-search`}>搜索用户名</label><div className="users-search-input"><Search size={16} /><input id={`${id}-search`} type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></div></div><label className="form-field users-role-filter" htmlFor={`${id}-group`}>筛选用户组<select id={`${id}-group`} value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">全部用户组</option>{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label></div>{loading ? <div className="settings-list-status"><LoaderCircle className="spin" size={18} />正在加载…</div> : error ? <div className="settings-list-error"><p className="form-error">{error}</p><button type="button" className="secondary-button" onClick={() => void load()}>重新加载</button></div> : <><p className="users-result-count">显示 {visible.length} / {users.length} 位用户</p><div className="users-account-list">{visible.map((user) => <UserAccount key={user.id} user={user} groups={groups} isCurrent={user.id === currentUser.id} onUpdated={userUpdated} onDeleted={(deleted) => { setUsers((items) => items.filter((item) => item.id !== deleted.id)); onNotify(`已删除账号 ${deleted.username}`); void load(); }} />)}</div></>}</section><CreateUser groups={groups} disabled={loading || !groups.length} onCreated={(user) => { setUsers((items) => [...items, user]); onNotify(`已创建用户 ${user.username}`); void load(); }} /></>}
+function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: User; version: number; onSaved: Notify; onMembers?: (groupId: string) => void }) {
+  const groups = useAdminData<{ groups: UserGroup[] }>("/user-groups", version);
+  const [dialog, setDialog] = useState<{ action: "edit" | "delete"; group?: UserGroup } | null>(null);
+  function saved(note: string) {
+    setDialog(null);
+    onSaved(note);
+  }
+  return <>
+    <section className="settings-card users-directory-card" aria-labelledby="users-groups-heading">
+      <div className="users-section-heading">
+        <h2 id="users-groups-heading">用户组</h2>
+        <button type="button" className="primary-button" onClick={() => setDialog({ action: "edit" })}><Plus size={15} />创建用户组</button>
+      </div>
+      <ContentState {...groups} loading={groups.loading && !groups.data}>
+        <div className="users-group-directory" aria-busy={groups.loading}>
+          {groups.data?.groups.map((group) => {
+            const canEdit = (!group.isSystem || group.id === "group-user") && (group.manageable ??
+              (currentUser.isOwner || group.permissions.every((permission) => currentUser.permissions?.includes(permission))));
+            return <article className="users-group-entry" key={group.id}>
+              <div className="users-group-copy">
+                <h3>{group.name} {group.isSystem && <span className="settings-badge">系统</span>}
+                  {group.isDefault && <span className="settings-badge">默认</span>}</h3>
+                {group.description && <p>{group.description}</p>}
+                {group.permissions.length ? <details className="users-group-permissions">
+                  <summary>{group.permissions.length} 项功能权限</summary>
+                  <ul>{group.permissions.map((permission) => <li className="settings-badge" key={permission}>{permissionLabels[permission]}</li>)}</ul>
+                </details> : <small>无额外功能权限</small>}
+              </div>
+              <div className="users-group-actions">
+                {onMembers ? <button type="button" className="text-button" onClick={() => onMembers(group.id)}
+                  aria-label={"查看 " + group.name + " 的成员"}>{group.memberCount ?? 0} 位成员</button>
+                  : <span>{group.memberCount ?? 0} 位成员</span>}
+                {canEdit && <button type="button" className="secondary-button" aria-label={"编辑 " + group.name}
+                  onClick={() => setDialog({ action: "edit", group })}>编辑</button>}
+                {canEdit && !group.isSystem && !group.isDefault && !group.memberCount && <button type="button" className="danger-button"
+                  aria-label={"删除 " + group.name} onClick={() => setDialog({ action: "delete", group })}>删除</button>}
+              </div>
+            </article>;
+          })}
+        </div>
+      </ContentState>
+    </section>
+    {dialog?.action === "edit" && <GroupDialog group={dialog.group} currentUser={currentUser} onClose={() => setDialog(null)} onSaved={saved} />}
+    {dialog?.action === "delete" && dialog.group && <DeleteGroupDialog group={dialog.group} onClose={() => setDialog(null)} onSaved={saved} />}
+  </>;
+}
+
+const eventLabels: Record<string, string> = {
+  create: "创建账号", password_reset: "重置密码", groups_update: "调整用户组", suspend: "停用账号",
+  activate: "恢复账号", revoke_sessions: "强制下线", delete: "删除账号",
+  group_create: "创建用户组", group_update: "更新用户组", group_delete: "删除用户组",
+};
+
+function ActivityLog({ version }: { version: number }) {
+  const [page, setPage] = useState(1);
+  const activity = useAdminData<Activity>("/users/activity?page=" + page, version);
+  return <section className="settings-card users-directory-card" aria-labelledby="users-activity-heading">
+    <div className="users-section-heading"><h2 id="users-activity-heading">管理日志</h2></div>
+    <ContentState {...activity} loading={activity.loading && !activity.data}>
+      <div aria-busy={activity.loading}>
+        {activity.data?.events.length ? <table className="users-activity-table">
+          <thead><tr><th scope="col">操作</th><th scope="col">对象</th><th scope="col">操作者</th><th scope="col">时间</th></tr></thead>
+          <tbody>{activity.data.events.map((event) => <tr key={event.id}>
+            <th scope="row">{eventLabels[event.action] ?? event.action}</th><td>{event.targetName}</td><td>{event.actorName}</td>
+            <td><time dateTime={event.createdAt}>{formatAccountDate(event.createdAt)}</time></td>
+          </tr>)}</tbody>
+        </table> : <div className="users-empty-state"><History size={21} /><strong>暂无管理记录</strong></div>}
+        {activity.data && <DirectoryPagination result={activity.data} loading={activity.loading} onPage={setPage} />}
+      </div>
+    </ContentState>
+  </section>;
+}
+
+export default function UsersPage({ currentUser, capabilities, onChanged, onNotify }: {
+  currentUser: User; capabilities: Capabilities; onChanged: () => Promise<void>; onNotify: Notify;
+}) {
+  const [section, setSection] = useState<Section>(capabilities.users ? "accounts" : "groups");
+  const [linkedGroup, setLinkedGroup] = useState("");
+  const [version, setVersion] = useState(0);
+  const showAccounts = section === "accounts" && capabilities.users;
+  const showGroups = section === "groups" && capabilities.groups;
+  const currentSection = showAccounts || showGroups || section === "activity" ? section : capabilities.users ? "accounts" : "groups";
+  function saved(note: string) {
+    setVersion((value) => value + 1);
+    onNotify(note);
+    void onChanged().catch((reason: unknown) => onNotify(messageOf(reason), true));
+  }
+  return <div className="settings-page users-page">
+    <header className="settings-page-heading">
+      <span className="settings-heading-icon" aria-hidden="true"><Users size={24} /></span><h1>用户管理</h1>
+    </header>
+    <nav className="users-sections" aria-label="用户管理区">
+      {capabilities.users && <button type="button" aria-pressed={currentSection === "accounts"}
+        onClick={() => { setLinkedGroup(""); setSection("accounts"); }}><Users size={16} />账号</button>}
+      {capabilities.groups && <button type="button" aria-pressed={currentSection === "groups"} onClick={() => setSection("groups")}><ShieldCheck size={16} />用户组与权限</button>}
+      <button type="button" aria-pressed={currentSection === "activity"} onClick={() => setSection("activity")}><History size={16} />管理日志</button>
+    </nav>
+    {currentSection === "accounts" && <Accounts key={linkedGroup} initialGroup={linkedGroup} currentUser={currentUser} version={version} onSaved={saved} />}
+    {currentSection === "groups" && <Groups currentUser={currentUser} version={version} onSaved={saved}
+      onMembers={capabilities.users ? (groupId) => { setLinkedGroup(groupId); setSection("accounts"); } : undefined} />}
+    {currentSection === "activity" && <ActivityLog version={version} />}
   </div>;
 }

@@ -1,5 +1,5 @@
 import { expect, request, test, type APIRequestContext, type Page } from '@playwright/test';
-import type { Bookmark, Bootstrap, User } from '../src/types';
+import type { Bookmark, Bootstrap, PermissionKey, User, UserGroup } from '../src/types';
 import { fixtureCookies } from './session';
 
 const personalNav = (page: Page) => page.getByRole('button', { name: /^个人书签/ });
@@ -21,9 +21,10 @@ async function rendered(page: Page) {
 }
 async function expectCardActions(page: Page, title: string, state: { pinned?: boolean; favorited?: boolean } = {}) {
   const actions = star(page, title, state.favorited).locator('..').getByRole('button');
-  await expect(actions).toHaveCount(4);
+  await expect(actions).toHaveCount(5);
   expect(await actions.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')))).toEqual([
     `${state.pinned ? '取消置顶' : '置顶'} ${title}`,
+    `查看 ${title} 的历史版本`,
     state.favorited ? `取消收藏 ${title}` : `收藏 ${title} 到个人书签`,
     `编辑 ${title}`,
     `删除 ${title}`,
@@ -42,6 +43,7 @@ test.describe('persisted personal favorites', () => {
   const bookmarkIds: string[] = [];
   let originalTagIds: Set<string>;
   let previousSettings: Pick<Bootstrap, 'siteMode'>;
+  let previousMemberPermissions: PermissionKey[];
 
   test.beforeAll(async ({ baseURL }) => {
     admin = await request.newContext({ baseURL, storageState: { cookies: fixtureCookies(baseURL), origins: [] } });
@@ -51,6 +53,9 @@ test.describe('persisted personal favorites', () => {
     originalTagIds = new Set(data.tags.map(tag => tag.id));
     previousSettings = { siteMode: data.siteMode };
     expect((await admin.patch('/api/settings', { data: { siteMode: 'public' } })).ok()).toBeTruthy();
+    const { groups }: { groups: UserGroup[] } = await (await admin.get('/api/user-groups')).json();
+    previousMemberPermissions = groups.find(group => group.id === 'group-user')!.permissions;
+    expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: [] } })).ok()).toBeTruthy();
   });
   test.afterEach(async () => {
     for (const id of bookmarkIds.splice(0)) expect((await admin.delete(`/api/bookmarks/${id}`)).ok()).toBeTruthy();
@@ -58,6 +63,7 @@ test.describe('persisted personal favorites', () => {
       if (!originalTagIds.has(tag.id) && tag.name === 'E2E Favorites') expect((await admin.delete(`/api/tags/${tag.id}`)).ok()).toBeTruthy();
     }
     for (const id of userIds.splice(0)) expect((await admin.delete(`/api/users/${id}`)).ok()).toBeTruthy();
+    expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: previousMemberPermissions } })).ok()).toBeTruthy();
     expect((await admin.patch('/api/settings', { data: previousSettings })).ok()).toBeTruthy();
   });
   test.afterAll(async () => { await admin.dispose(); });

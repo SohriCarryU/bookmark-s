@@ -37,6 +37,10 @@ async function mockCollection(page: Page, getData: () => Bootstrap, ready: Promi
   });
   await page.route('**/api/submissions', route => route.fulfill({ json: { submissions: [] } }));
   await page.route('**/api/users', route => route.fulfill({ json: { users: [owner] } }));
+  await page.route(/\/api\/users\/directory(?:\?|$)/, route => route.fulfill({ json: {
+    users: [{ ...owner, createdAt: null, lastLoginAt: null, disabledAt: null, manageable: false }],
+    groups: [], summary: { users: 1, suspended: 0 }, total: 1, page: 1, pageSize: 20,
+  } }));
   await page.route('**/api/me/preferences', route => route.fulfill({ json: { blockedTagIds: [], tags: getData().tags } }));
   await page.route(/\/api\/operations(?:\?|$)/, route => route.fulfill({ json: { operations: [], total: 0, page: 1, pageSize: 20 } }));
 }
@@ -125,13 +129,11 @@ test('admin and personal deep links survive delayed bootstrap and refresh', asyn
     expect(new URL(page.url()).searchParams.get('page')).toBe('2');
     release();
     await expect(page.getByRole('heading', { name: '站点配置', exact: true, level: 1 })).toBeVisible();
-    for (const name of ['访问模式', '用户权限', '网站图标', 'WebDAV 备份', 'S3 存储备份']) {
+    for (const name of ['访问模式', '网站图标', 'WebDAV 备份', 'S3 存储备份']) {
       await expect(page.getByRole('button', { name, exact: true })).toHaveAttribute('aria-expanded', 'false');
     }
     await page.getByRole('button', { name: '访问模式', exact: true }).press('Enter');
-    await page.getByRole('button', { name: '用户权限', exact: true }).press('Space');
     await expect(page.getByRole('radio', { name: /公开模式/ })).toBeVisible();
-    await expect(page.getByRole('switch', { name: '允许用户添加书签', exact: true })).toBeVisible();
     expect(new URL(page.url()).searchParams.get('page')).toBe('2');
     for (const [view, heading] of [['settings', '站点配置'], ['users', '用户管理'], ['personalization', '个性化'], ['operations', '操作记录']]) {
       await page.goto(`/?view=${view}&pageSize=20`);
@@ -139,6 +141,10 @@ test('admin and personal deep links survive delayed bootstrap and refresh', asyn
       if (view === 'settings') {
         await page.getByRole('button', { name: '网站图标', exact: true }).click();
         await expect(page.getByRole('switch', { name: '服务器缓存图标', exact: true })).toBeVisible();
+      }
+      if (view === 'users') {
+        await expect(page.getByRole('navigation', { name: '用户管理区', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: '查看 admin', exact: true })).toBeVisible();
       }
       await page.reload();
       await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeVisible();

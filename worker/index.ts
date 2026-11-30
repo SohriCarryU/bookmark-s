@@ -1,4 +1,5 @@
 import { createApp } from '../server/app.js'
+import { createBookmarkSnapshotResolver } from '../server/bookmark-snapshot.js'
 import { createD1Database, type D1Binding } from '../server/db.js'
 import { createSiteIconResolver } from '../server/site-icons.js'
 import { createWebDavBackupService } from '../server/webdav-backup.js'
@@ -13,6 +14,8 @@ interface Env {
   SESSION_SECRET: string
   SECURE_COOKIES?: string
   PUBLIC_URL?: string
+  CF_SCREENSHOT_ACCOUNT_ID?: string
+  CF_SCREENSHOT_API_TOKEN?: string
 }
 
 // Keep one API app per environment in an isolate, preserving basic rate-limit buckets.
@@ -39,6 +42,7 @@ function runtime(env: Env) {
         adminPassword: env.ADMIN_PASSWORD,
         sessionSecret: env.SESSION_SECRET,
         publicOrigin: env.PUBLIC_URL,
+        resolveBookmarkSnapshot: createBookmarkSnapshotResolver(env.CF_SCREENSHOT_ACCOUNT_ID, env.CF_SCREENSHOT_API_TOKEN),
         secureCookies: env.SECURE_COOKIES === undefined ? undefined : env.SECURE_COOKIES === 'true',
         // Workers' native public-network fetch does not use Node's socket/DNS
         // adapter. Every redirect remains subject to the resolver's URL policy.

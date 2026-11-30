@@ -6,6 +6,7 @@ import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import { createApp } from './app.js'
+import { createBookmarkSnapshotResolver } from './bookmark-snapshot.js'
 import { createSqliteDatabase } from './sqlite.js'
 import { createClientIpResolver } from './client-ip.js'
 import { createSiteIconResolver } from './site-icons.js'
@@ -31,6 +32,7 @@ const app = createApp(db, {
   adminPassword,
   sessionSecret,
   publicOrigin: process.env.PUBLIC_URL,
+  resolveBookmarkSnapshot: createBookmarkSnapshotResolver(process.env.CF_SCREENSHOT_ACCOUNT_ID, process.env.CF_SCREENSHOT_API_TOKEN),
   secureCookies: process.env.SECURE_COOKIES === undefined ? production : process.env.SECURE_COOKIES === 'true',
   resolveSiteIcon: createSiteIconResolver(createNodeIconFetcher()),
   webdav,

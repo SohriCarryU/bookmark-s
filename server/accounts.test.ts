@@ -365,6 +365,127 @@ test('reset passwords invalidate existing cookies and only accept the new passwo
   assert.equal((await request('/api/bookmarks', 'POST', { ...input, url: 'https://deleted.example' }, refreshed)).status, 401)
 })
 
+test('directory filters and paginates accounts, and lifecycle actions preserve user content', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const reader = await createUser(owner, 'Lifecycle')
+  const path = `/api/users/${reader.id}`
+  const firstSession = await login(reader.username, password)
+  const secondSession = await login(reader.username, password)
+  const state = async (query = '') => (await (await request('/api/users/directory?' + query, 'GET', undefined, owner)).json())
+  const firstList = await state('q=lifecycle&group=group-user&status=active')
+  assert.equal(firstList.total, 1)
+  assert.equal(firstList.users[0].id, reader.id)
+  assert.ok(firstList.users[0].createdAt)
+  assert.ok(firstList.users[0].lastLoginAt)
+  assert.equal(firstList.users[0].manageable, true)
+  assert.equal(firstList.users[0].passwordHash, undefined)
+  assert.equal((await request('/api/users/directory?page=-1', 'GET', undefined, owner)).status, 400)
+  assert.equal((await request('/api/users/directory', 'GET', undefined, firstSession)).status, 403)
+
+  await db.run("UPDATE bookmarks SET created_by = ? WHERE id = 'github'", [reader.username])
+  assert.equal((await request(path, 'PATCH', { revokeSessions: true }, owner)).status, 200)
+  for (const cookie of [firstSession, secondSession]) {
+    assert.equal((await (await request('/api/bootstrap', 'GET', undefined, cookie)).json()).user, null)
+  }
+  const currentSession = await login(reader.username, password)
+  assert.equal((await request(path, 'PATCH', { status: 'suspended' }, owner)).status, 200)
+  assert.equal((await (await request('/api/bootstrap', 'GET', undefined, currentSession)).json()).user, null)
+  assert.equal((await request('/api/auth/login', 'POST', { username: reader.username, password })).status, 401)
+  const suspended = await state('status=suspended')
+  assert.equal(suspended.total, 1)
+  assert.equal(suspended.summary.suspended, 1)
+  assert.ok(suspended.users[0].disabledAt)
+  assert.equal((await request(path, 'PATCH', { status: 'active' }, owner)).status, 200)
+  assert.equal((await (await request('/api/bootstrap', 'GET', undefined, currentSession)).json()).user, null)
+  await login(reader.username, password)
+  assert.equal((await db.get<{ createdBy: string }>("SELECT created_by AS createdBy FROM bookmarks WHERE id = 'github'"))?.createdBy, reader.username)
+
+  await db.run(`WITH RECURSIVE entries(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM entries WHERE n < 21)
+    INSERT INTO users (id,username,username_key,password_hash)
+    SELECT 'page-' || n,'page-' || n,'page-' || n,'fixture' FROM entries`)
+  const firstPage = await state('q=page-')
+  const secondPage = await state('q=page-&page=2')
+  assert.equal(firstPage.total, 21)
+  assert.equal(firstPage.users.length, 20)
+  assert.equal(secondPage.users.length, 1)
+  assert.equal((await state('q=page-&page=500')).page, 2)
+  assert.equal(new Set([...firstPage.users, ...secondPage.users].map(user => user.id)).size, 21)
+
+  const audit = await (await request('/api/users/activity', 'GET', undefined, owner)).json()
+  assert.deepEqual(audit.events.map((event: { action: string }) => event.action), ['activate', 'suspend', 'revoke_sessions', 'create'])
+  assert.ok(audit.events.every((event: { actorName: string; targetName: string }) => event.actorName === 'admin' && event.targetName === reader.username))
+  assert.ok(!JSON.stringify(audit).includes(password))
+})
+
+test('delegated account and group permissions allow routine work within the actor’s scope', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const createdGroup = await request('/api/user-groups', 'POST', {
+    name: 'Account support', permissions: ['manage_users', 'manage_groups'],
+  }, owner)
+  assert.equal(createdGroup.status, 201)
+  const { group } = await createdGroup.json()
+  const staff = await createUser(owner, 'staff', { groupIds: [group.id] })
+  const ownerManaged = await createUser(owner, 'protected-admin', { role: 'admin' })
+  const delegated = await login(staff.username, password)
+  const directory = await (await request('/api/users/directory', 'GET', undefined, delegated)).json()
+  assert.equal(directory.groups.find((entry: { id: string }) => entry.id === 'group-admin').assignable, false)
+  assert.equal(directory.users.find((entry: { id: string }) => entry.id === ownerManaged.id).manageable, false)
+  assert.equal((await request('/api/users', 'POST', { username: 'extra-admin', password, role: 'admin' }, delegated)).status, 403)
+  assert.equal((await request(`/api/users/${staff.id}`, 'PATCH', { groupIds: ['group-admin'] }, delegated)).status, 403)
+  assert.equal((await request(`/api/users/${ownerManaged.id}`, 'PATCH', { password: 'replacement-password' }, delegated)).status, 403)
+  assert.equal((await request(`/api/users/${ownerManaged.id}`, 'DELETE', undefined, delegated)).status, 403)
+  assert.equal((await request('/api/user-groups', 'POST', { name: 'Overreach', permissions: ['manage_settings'] }, delegated)).status, 403)
+  assert.equal((await request(`/api/user-groups/${group.id}`, 'PATCH', { permissions: ['manage_settings'] }, delegated)).status, 403)
+  const ordinary = await createUser(delegated, 'ordinary')
+  assert.equal((await request(`/api/users/${ordinary.id}`, 'PATCH', { status: 'suspended' }, delegated)).status, 200)
+  assert.equal((await request('/api/user-groups', 'POST', { name: 'Basic accounts', permissions: [] }, delegated)).status, 201)
+  assert.equal((await request('/api/users/activity', 'GET', undefined, await login(ownerManaged.username, password))).status, 200)
+  assert.equal((await request('/api/users/activity', 'GET', undefined, undefined)).status, 401)
+})
+
+test('pending delegated writes fail when the actor loses management access', async t => {
+  let target: string | undefined
+  let captured!: () => void
+  let resume!: () => void
+  const read = new Promise<void>(resolve => { captured = resolve })
+  const released = new Promise<void>(resolve => { resume = resolve })
+  const { db, request, login, createUser } = setup(database => ({
+    ...database,
+    async get<T>(sql: string, params?: unknown[]) {
+      const row = await database.get<T>(sql, params)
+      if (target && params?.[0] === target && sql.startsWith('SELECT id, username, role,')) {
+        target = undefined
+        captured()
+        await released
+      }
+      return row
+    },
+  }))
+  t.after(() => { resume(); db.close() })
+  const owner = await login()
+  const groupResponse = await request('/api/user-groups', 'POST', { name: 'Support', permissions: ['manage_users'] }, owner)
+  const { group } = await groupResponse.json()
+  const staff = await createUser(owner, 'delegated', { groupIds: [group.id] })
+  const ordinary = await createUser(owner, 'target')
+  const delegate = await login(staff.username, password)
+  assert.equal((await request('/api/user-groups', 'GET', undefined, delegate)).status, 403)
+  assert.ok((await (await request('/api/users/directory', 'GET', undefined, delegate)).json())
+    .groups.some((entry: { id: string; assignable: boolean }) => entry.id === 'group-user' && entry.assignable))
+  target = ordinary.id
+  const pending = request(`/api/users/${ordinary.id}`, 'PATCH', { status: 'suspended' }, delegate)
+  await read
+  assert.equal((await request(`/api/user-groups/${group.id}`, 'PATCH', { permissions: [] }, owner)).status, 200)
+  resume()
+  assert.equal((await pending).status, 409)
+  const active = await (await request('/api/users/directory?q=target&status=active', 'GET', undefined, owner)).json()
+  assert.equal(active.total, 1)
+  assert.equal((await request('/api/users/activity', 'GET', undefined, delegate)).status, 403)
+})
+
 test('a concurrent password reset cannot undo an administrator demotion', async t => {
   let heldId: string | undefined
   let captureRead!: () => void
@@ -441,7 +562,7 @@ test('legacy site permissions migrate into the default user group without changi
   old.exec("UPDATE settings SET value = 'private' WHERE key = 'site_mode'")
   old.exec("INSERT INTO settings (key,value) VALUES ('allow_user_add_bookmarks','1'),('allow_user_pin_bookmarks','1')")
   old.exec("UPDATE bookmarks SET created_by = 'Legacy', clicks = 8899 WHERE id = 'github'")
-  const originalUsers = old.prepare('SELECT * FROM users ORDER BY id').all()
+  const originalUsers = old.prepare('SELECT *,NULL AS disabled_at,NULL AS last_login_at FROM users ORDER BY id').all()
   const originalBookmarks = old.prepare('SELECT *,NULL AS icon_url FROM bookmarks ORDER BY id').all()
   old.close()
   let db = createSqliteDatabase(filename)

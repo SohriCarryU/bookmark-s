@@ -11,6 +11,7 @@ import {
   ArrowDownWideNarrow,
   ArrowUpDown,
   ArrowUpRight,
+  Award,
   Bookmark as BookmarkIcon,
   Check,
   ChevronLeft,
@@ -37,6 +38,8 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Users,
   SlidersHorizontal,
@@ -51,7 +54,10 @@ import TagFilters from "./TagFilters";
 import SettingsPage from "./SettingsPage";
 import UsersPage from "./UsersPage";
 import PersonalizationPage from "./PersonalizationPage";
+import LevelsPage from "./LevelsPage";
 import OperationsPage from "./OperationsPage";
+import BookmarkHistoryModal from "./BookmarkHistoryModal";
+import BookmarkDetailModal from "./BookmarkDetailModal";
 import BookmarkAuthors from "./BookmarkAuthors";
 import FavoriteButton from "./FavoriteButton";
 import SiteIcon from "./SiteIcon";
@@ -61,10 +67,11 @@ import useNavigation, { availableNavigation, type NavigationState } from "./useN
 import useFavorites from "./useFavorites";
 import type { Bookmark, Bootstrap, Category, Submission } from "./types";
 import type { PermissionKey } from "../shared/permissions";
+import { compareBookmarkPopularity, type BookmarkVote } from "../shared/bookmark-ranking";
 
 type ModalState =
   | null
-  | { kind: "login" }
+  | { kind: "login"; returnToBookmarkId?: string }
   | { kind: "share" }
   | { kind: "category"; category?: Category }
   | { kind: "delete-category"; category: Category }
@@ -74,6 +81,8 @@ type ModalState =
   | { kind: "tags" }
   | { kind: "batch-tags"; mode: "add" | "remove"; bookmarkIds: string[] }
   | { kind: "bookmark"; bookmark?: Bookmark }
+  | { kind: "bookmark-history"; bookmark: Bookmark }
+  | { kind: "bookmark-detail"; bookmarkId: string }
   | { kind: "delete"; bookmark: Bookmark };
 const number = new Intl.NumberFormat("zh-CN");
 const compact = new Intl.NumberFormat("en", {
@@ -111,6 +120,7 @@ export default function App() {
     () => window.matchMedia("(max-width: 700px)").matches,
   );
   const [workingId, setWorkingId] = useState<string | null>(null);
+  const [votingId, setVotingId] = useState<string | null>(null);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [inboxError, setInboxError] = useState("");
@@ -126,6 +136,10 @@ export default function App() {
   modalRef.current = modal;
   const categories = data?.categories ?? [];
   const bookmarks = data?.bookmarks ?? [];
+  const bookmarkRankings = data?.bookmarkRankings;
+  const detailBookmark = modal?.kind === "bookmark-detail"
+    ? bookmarks.find((bookmark) => bookmark.id === modal.bookmarkId)
+    : undefined;
   const tags = data?.tags ?? [];
   const category = categories.find((item) => item.id === filter);
   const permissions = new Set(data?.user?.permissions ?? []);
@@ -242,12 +256,16 @@ export default function App() {
       if (!canViewContent) return null;
       if (current.kind === "share") return current;
       if (current.kind === "bookmark") return canAddBookmarks && (!current.bookmark || can("edit_bookmarks")) ? current : null;
+      if (current.kind === "bookmark-history") return canViewOperations ? current : null;
       if (current.kind === "category" || current.kind === "delete-category" || current.kind === "category-order") return can("manage_categories") ? current : null;
       if (current.kind === "tags" || current.kind === "batch-tags") return can("manage_tags") ? current : null;
       if (current.kind === "review" || current.kind === "inbox") return canReviewSubmissions ? current : null;
       return current;
     });
-  }, [canViewContent, canAddBookmarks, canReviewSubmissions, canManageCategories, canManageTags]);
+  }, [canViewContent, canAddBookmarks, canViewOperations, canReviewSubmissions, canManageCategories, canManageTags]);
+  useEffect(() => {
+    if (modal?.kind === "bookmark-detail" && !detailBookmark) setModal(null);
+  }, [modal, detailBookmark]);
   useEffect(() => {
     setJumpPage("");
     setJumpError("");
@@ -352,11 +370,11 @@ export default function App() {
         (a, b) =>
           Number(isPinnedHere(b)) - Number(isPinnedHere(a)) ||
           (sort === "popular"
-            ? b.clicks - a.clicks
+            ? compareBookmarkPopularity(a, b, bookmarkRankings)
             : Date.parse(b.createdAt) - Date.parse(a.createdAt)) ||
           a.title.localeCompare(b.title, "zh-CN"),
       );
-  }, [folderAndSearchMatches, selectedTagIds, tagMatchMode, untagged, sort, isPinnedHere]);
+  }, [folderAndSearchMatches, selectedTagIds, tagMatchMode, untagged, sort, isPinnedHere, bookmarkRankings]);
   const contextualTags = useMemo(() => {
     const candidates =
       tagMatchMode === "all" && selectedTagIds.length > 0 && !untagged
@@ -470,9 +488,9 @@ export default function App() {
   const spotlight = useMemo(
     () =>
       [...bookmarks].sort(
-        (a, b) => Number(b.pinned) - Number(a.pinned) || b.clicks - a.clicks,
+        (a, b) => Number(b.pinned) - Number(a.pinned) || compareBookmarkPopularity(a, b, bookmarkRankings),
       )[0],
-    [bookmarks],
+    [bookmarks, bookmarkRankings],
   );
 
   function updateBookmark(bookmark: Bookmark) {
@@ -513,6 +531,25 @@ export default function App() {
       .catch(() => {
         /* Visiting a site should still work if click counting is temporarily unavailable. */
       });
+  }
+  async function toggleBookmarkVote(bookmark: Bookmark, vote: BookmarkVote) {
+    if (votingId || sessionChangingRef.current) return;
+    if (!data?.user) {
+      setModal({ kind: "login" });
+      return;
+    }
+    const cancel = bookmarkRankings?.[bookmark.id]?.vote === vote;
+    setVotingId(bookmark.id);
+    try {
+      await api(`/bookmarks/${encodeURIComponent(bookmark.id)}/vote`, cancel
+        ? { method: "DELETE" }
+        : { method: "PUT", body: JSON.stringify({ vote }) });
+      await refreshData();
+    } catch (error) {
+      setToast({ message: messageOf(error), error: true });
+    } finally {
+      setVotingId(null);
+    }
   }
   async function togglePin(bookmark: Bookmark) {
     const pinned = isPinnedHere(bookmark);
@@ -619,6 +656,11 @@ export default function App() {
     navigate({ view: value });
     setMobileOpen(false);
     window.scrollTo(0, 0);
+    if (value === "levels") void refreshLevels();
+  }
+  async function refreshLevels() {
+    try { await refreshData(); }
+    catch (error) { setToast({ message: messageOf(error), error: true }); }
   }
   const collectionTitle =
     query.trim() || selectedTagIds.length > 0 || untagged
@@ -801,6 +843,17 @@ export default function App() {
             )}
             {data?.user && (
               <button
+                className={`nav-item settings-nav${view === "levels" ? " active" : ""}`}
+                aria-current={view === "levels" ? "page" : undefined}
+                onClick={() => selectView("levels")}
+              >
+                <span className="nav-icon"><Award size={18} /></span>
+                <span>等级与权限</span>
+                <span className="nav-count" aria-hidden="true">{data.levelProgress?.level ?? 0} 级</span>
+              </button>
+            )}
+            {data?.user && (
+              <button
                 className={`nav-item settings-nav${view === "personalization" ? " active" : ""}`}
                 aria-current={view === "personalization" ? "page" : undefined}
                 onClick={() => selectView("personalization")}
@@ -844,7 +897,7 @@ export default function App() {
               <span>收藏馆</span>
               <ChevronRight size={14} />
               <strong>
-                {view === "settings" ? "站点配置" : view === "users" ? "用户管理" : view === "operations" ? "操作记录" : view === "personalization" ? "个性化配置" : !canViewContent ? "收藏馆" : filter === "favorites"
+                {view === "settings" ? "站点配置" : view === "users" ? "用户管理" : view === "operations" ? "操作记录" : view === "levels" ? "等级与权限" : view === "personalization" ? "个性化配置" : !canViewContent ? "收藏馆" : filter === "favorites"
                   ? "个人书签"
                   : (category?.name ?? "全部书签")}
               </strong>
@@ -924,6 +977,11 @@ export default function App() {
           ) : canViewOperations && view === "operations" ? (
             <main className="main-content">
               <OperationsPage onChanged={async () => { await Promise.all([refreshData(), loadInbox()]); }} onNotify={(message, error) => setToast({ message, error })} />
+            </main>
+          ) : data?.user && view === "levels" ? (
+            <main className="main-content">
+              <LevelsPage progress={data.levelProgress ?? { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount }}
+                onShare={() => setModal({ kind: "share" })} onRefresh={refreshLevels} />
             </main>
           ) : data?.user && view === "personalization" ? (
             <main className="main-content">
@@ -1235,10 +1293,16 @@ export default function App() {
                   {displayed.map((bookmark) => {
                     const itemCategories = categories.filter((item) => (bookmark.categoryIds ?? [bookmark.categoryId]).includes(item.id));
                     const pinned = isPinnedHere(bookmark);
+                    const ranking = bookmarkRankings?.[bookmark.id];
                     return (
                       <article
                         className={`bookmark-card${pinned ? " is-pinned" : ""}${selectedBookmarkIds.includes(bookmark.id) ? " is-selected" : ""}`}
                         key={bookmark.id}
+                        onClick={(event) => {
+                          if (!(event.target instanceof Element) || event.target.closest("a, button, input, label, [tabindex]")) return;
+                          event.currentTarget.querySelector<HTMLAnchorElement>(".bookmark-open")?.focus();
+                          setModal({ kind: "bookmark-detail", bookmarkId: bookmark.id });
+                        }}
                       >
                         <div className="card-top">
                           {can("manage_categories") && batchMode && (
@@ -1273,6 +1337,14 @@ export default function App() {
                                   onClick={() => void togglePin(bookmark)}
                                 >
                                   <Pin size={14} />
+                                </button>}
+                                {canViewOperations && <button
+                                  className="icon-button"
+                                  title="查看历史版本"
+                                  aria-label={`查看 ${bookmark.title} 的历史版本`}
+                                  onClick={() => setModal({ kind: "bookmark-history", bookmark })}
+                                >
+                                  <History size={14} />
                                 </button>}
                                 <FavoriteButton
                                   title={bookmark.title}
@@ -1310,13 +1382,21 @@ export default function App() {
                           href={bookmark.url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(event) => visit(bookmark, event)}
+                          onClick={(event) => {
+                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+                              visit(bookmark, event);
+                              return;
+                            }
+                            event.preventDefault();
+                            setModal({ kind: "bookmark-detail", bookmarkId: bookmark.id });
+                          }}
                           onAuxClick={(event) => visit(bookmark, event)}
-                          aria-label={`打开 ${bookmark.title}（新标签页）`}
+                          aria-haspopup="dialog"
+                          aria-label={`查看 ${bookmark.title} 的详情`}
                         >
                           <h3>
                             {bookmark.title}
-                            <ArrowUpRight size={15} />
+                            <ChevronRight size={15} aria-hidden="true" />
                           </h3>
                           <span className="bookmark-domain">
                             {domain(bookmark.url)}
@@ -1366,13 +1446,26 @@ export default function App() {
                             {itemCategory.name}
                           </button>)}
                           </div>
-                          <span
-                            className="click-count"
-                            title={`总点击 ${number.format(bookmark.clicks)} 次`}
-                          >
-                            <MousePointer2 size={13} />
-                            {compact.format(bookmark.clicks)}
-                          </span>
+                          <div className="bookmark-card-stats">
+                            <div className="bookmark-votes" role="group" aria-label={`${bookmark.title} 的赞踩`}>
+                              <button type="button" className="icon-button bookmark-vote"
+                                aria-label={`给 ${bookmark.title} 点赞，${number.format(ranking?.likes ?? 0)} 个赞`}
+                                aria-pressed={ranking?.vote === 1} title={ranking?.vote === 1 ? "取消点赞" : "点赞"}
+                                disabled={votingId !== null || sessionChanging} onClick={() => void toggleBookmarkVote(bookmark, 1)}>
+                                <ThumbsUp size={13} aria-hidden="true" />{compact.format(ranking?.likes ?? 0)}
+                              </button>
+                              <button type="button" className="icon-button bookmark-vote"
+                                aria-label={`给 ${bookmark.title} 点踩，${number.format(ranking?.dislikes ?? 0)} 个踩`}
+                                aria-pressed={ranking?.vote === -1} title={ranking?.vote === -1 ? "取消点踩" : "点踩"}
+                                disabled={votingId !== null || sessionChanging} onClick={() => void toggleBookmarkVote(bookmark, -1)}>
+                                <ThumbsDown size={13} aria-hidden="true" />{compact.format(ranking?.dislikes ?? 0)}
+                              </button>
+                            </div>
+                            <span className="click-count" title={`总点击 ${number.format(bookmark.clicks)} 次`}>
+                              <MousePointer2 size={13} />
+                              {compact.format(bookmark.clicks)}
+                            </span>
+                          </div>
                         </div>
                       </article>
                     );
@@ -1438,16 +1531,32 @@ export default function App() {
       )}
       {modal?.kind === "login" && (
         <LoginModal
-          onClose={() => setModal(null)}
+          onClose={() => setModal(modal.returnToBookmarkId
+            ? { kind: "bookmark-detail", bookmarkId: modal.returnToBookmarkId } : null)}
           onLogin={(user) => {
             resetFavorites(user.id);
             setData((current) => (current ? { ...current, user, favoriteBookmarkIds: [] } : current));
             void refreshData().catch((error) =>
               setToast({ message: messageOf(error), error: true }),
             );
-            setModal(null);
+            setModal(modal.returnToBookmarkId
+              ? { kind: "bookmark-detail", bookmarkId: modal.returnToBookmarkId } : null);
             setToast({ message: "欢迎回来" });
           }}
+        />
+      )}
+      {detailBookmark && canViewContent && (
+        <BookmarkDetailModal
+          key={`${detailBookmark.id}:${data?.user?.id ?? ""}`}
+          bookmark={detailBookmark}
+          hostname={domain(detailBookmark.url)}
+          user={data?.user ?? null}
+          snapshotsEnabled={!!data?.bookmarkSnapshotsEnabled}
+          cacheSiteIcons={data?.cacheSiteIcons ?? true}
+          publicSite={data?.siteMode === "public"}
+          onVisit={(event) => visit(detailBookmark, event)}
+          onLogin={() => setModal({ kind: "login", returnToBookmarkId: detailBookmark.id })}
+          onClose={() => setModal(null)}
         />
       )}
       {(modal?.kind === "bookmark" || modal?.kind === "share") && (
@@ -1475,6 +1584,9 @@ export default function App() {
             setModal(null);
           }}
         />
+      )}
+      {modal?.kind === "bookmark-history" && canViewOperations && (
+        <BookmarkHistoryModal bookmark={modal.bookmark} onClose={() => setModal(null)} />
       )}
       {modal?.kind === "review" && canReviewSubmissions && (
         <BookmarkModal

@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { Database, Statement } from './db.js'
+import { bookmarkCommentsMigrationSql, bookmarkCommentLikesMigrationSql, bookmarkVotesMigrationSql, accountManagementMigrationSql, userLevelsMigrationSql } from './schema.js'
 import { schemaSql, seedSql, tagsMigrationSql, accountsMigrationSql, sitePermissionsMigrationSql, collectionsMigrationSql, operationsMigrationSql, categoryOperationsMigrationSql, personalFavoritesMigrationSql, bookmarkIconsMigrationSql, userGroupsMigrationSql, scopedPinPermissionsMigrationSql, groupSitePermissionsMigrationSql } from './schema.js'
 
 export function createSqliteDatabase(filename: string): Database & { close(): void } {
@@ -115,6 +116,56 @@ export function createSqliteDatabase(filename: string): Database & { close(): vo
   if (!groupSitePermissionsMigrated) {
     try {
       sqlite.exec(`BEGIN IMMEDIATE; ${groupSitePermissionsMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const bookmarkCommentsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0013_bookmark_comments'").get()
+  if (!bookmarkCommentsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkCommentsMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const commentLikesMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0014_bookmark_comment_likes'").get()
+  if (!commentLikesMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkCommentLikesMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const bookmarkVotesMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0015_bookmark_votes'").get()
+  if (!bookmarkVotesMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkVotesMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const accountManagementMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0016_account_management'").get()
+  if (!accountManagementMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${accountManagementMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const userLevelsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0017_user_levels'").get()
+  if (!userLevelsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${userLevelsMigrationSql} COMMIT;`)
     } catch (error) {
       sqlite.exec('ROLLBACK')
       sqlite.close()

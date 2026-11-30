@@ -22,6 +22,7 @@ export default function Modal({
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const timer = window.setTimeout(() => {
+      if (dialogRef.current?.contains(document.activeElement)) return;
       const autofocus =
         dialogRef.current?.querySelector<HTMLElement>("[data-autofocus]");
       (autofocus ?? dialogRef.current)?.focus();

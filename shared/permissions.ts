@@ -1,3 +1,5 @@
+export const unlimitedQuotaPermission = "unlimited_quotas";
+
 export const permissionKeys = [
   "manage_users",
   "manage_groups",
@@ -11,6 +13,7 @@ export const permissionKeys = [
   "manage_categories",
   "review_submissions",
   "view_operations",
+  unlimitedQuotaPermission,
 ] as const;
 
 export type PermissionKey = (typeof permissionKeys)[number];
@@ -28,6 +31,7 @@ export const permissionLabels: Record<PermissionKey, string> = {
   manage_categories: "管理文件夹",
   review_submissions: "审核网站分享",
   view_operations: "查看操作记录",
+  [unlimitedQuotaPermission]: "4 级 · 评论和个人收藏不限",
 };
 
 export const allPermissions = [...permissionKeys] as PermissionKey[];

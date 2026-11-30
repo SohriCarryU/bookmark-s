@@ -4,13 +4,14 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { createApp } from './app.js'
+import { createApp, type AppConfig } from './app.js'
+import { createBookmarkSnapshotResolver } from './bookmark-snapshot.js'
 import { createSqliteDatabase } from './sqlite.js'
 
 const config = { adminUsername: 'admin', adminPassword: 'bookmark-s-demo', sessionSecret: 'a-test-secret-that-is-at-least-32-characters', secureCookies: false }
-function setup() {
+function setup(overrides: Partial<AppConfig> = {}) {
   const db = createSqliteDatabase(':memory:')
-  const app = createApp(db, config)
+  const app = createApp(db, { ...config, ...overrides })
   const request = (path: string, method = 'GET', body?: unknown, cookie?: string, extraHeaders: Record<string, string> = {}) => app.request(`http://localhost${path}`, {
     method,
     headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(cookie ? { Cookie: cookie } : {}), ...extraHeaders },
@@ -41,6 +42,204 @@ test('public bootstrap returns grouped metadata, ranking and atomic click totals
   const after = await (await request('/api/bootstrap')).json()
   assert.equal(after.bookmarks.find((bookmark: { id: string }) => bookmark.id === 'github').clicks, before + 8)
   assert.equal(after.stats.totalClicks, initial.stats.totalClicks + 8)
+})
+
+test('bookmark voting allows one choice per user and ranks by net votes, clicks, and last edit', async t => {
+  const { db, request, login } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const account = { username: 'bookmark-voter', password: 'bookmark-voting-password' }
+  const registered = await request('/api/users', 'POST', account, owner)
+  assert.equal(registered.status, 201)
+  const { user } = await registered.json()
+  const member = (await request('/api/auth/login', 'POST', account)).headers.get('set-cookie')!.split(';')[0]
+  const ids = ['vercel', 'mdn', 'stackoverflow']
+  const editTime = '2025-05-01T00:00:00.000Z'
+  await db.run("UPDATE bookmarks SET clicks = 10, created_at = '2025-01-01T00:00:00.000Z' WHERE id IN ('mdn','stackoverflow')")
+  await db.run("UPDATE bookmarks SET clicks = 20 WHERE id = 'vercel'")
+  assert.equal((await request('/api/bookmarks/stackoverflow', 'PATCH', { title: 'Edited Stack Overflow' }, owner)).status, 200)
+  await db.run("UPDATE operations SET created_at = ? WHERE action = 'edit'", [editTime])
+
+  async function ranking(cookie?: string) {
+    const result = await (await request('/api/bootstrap', 'GET', undefined, cookie)).json()
+    return {
+      order: result.bookmarks.map((bookmark: { id: string }) => bookmark.id).filter((id: string) => ids.includes(id)),
+      votes: result.bookmarkRankings,
+    }
+  }
+  const path = '/api/bookmarks/mdn/vote'
+  assert.deepEqual((await ranking()).order, ['vercel', 'stackoverflow', 'mdn'])
+  assert.equal((await ranking()).votes.stackoverflow.editedAt, editTime)
+  assert.equal((await request(path, 'PUT', { vote: 1 })).status, 401)
+  assert.equal((await request(path, 'PUT', { vote: 2 }, owner)).status, 400)
+  const retries = await Promise.all([request(path, 'PUT', { vote: 1 }, owner), request(path, 'PUT', { vote: 1 }, owner)])
+  assert.deepEqual(retries.map(response => response.status), [200, 200])
+  assert.deepEqual((await ranking()).order, ['mdn', 'vercel', 'stackoverflow'])
+  assert.deepEqual((await ranking()).votes.mdn, { likes: 1, dislikes: 0, vote: 0, editedAt: '2025-01-01T00:00:00.000Z' })
+  assert.equal((await ranking(owner)).votes.mdn.vote, 1)
+
+  assert.equal((await request(path, 'PUT', { vote: -1 }, owner)).status, 200)
+  assert.deepEqual((await ranking(owner)).votes.mdn, { likes: 0, dislikes: 1, vote: -1, editedAt: '2025-01-01T00:00:00.000Z' })
+  assert.equal((await request(path, 'PUT', { vote: 1 }, member)).status, 200)
+  assert.deepEqual((await ranking(member)).order, ['vercel', 'stackoverflow', 'mdn'])
+  assert.equal((await ranking(member)).votes.mdn.vote, 1)
+  assert.equal((await request('/api/bookmarks/mdn', 'PATCH', { description: 'A revised summary' }, owner)).status, 200)
+  const journal = await (await request('/api/operations', 'GET', undefined, owner)).json()
+  assert.equal((await request(`/api/operations/${journal.operations[0].id}/revert`, 'POST', undefined, owner)).status, 200)
+  const retained = await db.all<{ vote: number }>('SELECT vote FROM bookmark_votes WHERE bookmark_id = ? ORDER BY vote', ['mdn'])
+  assert.deepEqual(retained.map(({ vote }) => vote), [-1, 1])
+  assert.equal((await request(path, 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await request(path, 'DELETE', undefined, owner)).status, 200)
+  assert.deepEqual((await ranking()).order, ['mdn', 'vercel', 'stackoverflow'])
+  assert.equal((await request(`/api/users/${user.id}`, 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await ranking()).votes.mdn.likes, 0)
+  assert.equal((await db.all('SELECT * FROM bookmark_vote_revert_stash')).length, 0)
+})
+
+test('bookmark comments have trusted authors, stable pagination, and site visibility rules', async t => {
+  const { db, request, login } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const path = '/api/bookmarks/github/comments'
+  assert.equal((await request(path, 'POST', { body: 'anonymous' })).status, 401)
+  assert.equal((await request(path, 'POST', { body: '    ' }, owner)).status, 400)
+  const created = await request(path, 'POST', { body: '  <b>plain text</b>\nsecond line  ', authorName: 'forged' }, owner)
+  assert.equal(created.status, 201)
+  const comment = await created.json()
+  assert.equal(comment.authorName, 'admin')
+  assert.equal(comment.body, '<b>plain text</b>\nsecond line')
+  assert.equal(comment.canDelete, true)
+  assert.equal(Object.hasOwn(comment, 'authorId'), false)
+
+  const account = { username: 'reviewer', password: 'discussion-password' }
+  assert.equal((await request('/api/users', 'POST', account, owner)).status, 201)
+  const member = (await request('/api/auth/login', 'POST', account)).headers.get('set-cookie')!.split(';')[0]
+  assert.equal((await request(`${path}/${comment.id}`, 'DELETE', undefined, member)).status, 403)
+  assert.equal((await (await request(path)).json()).comments[0].canDelete, false)
+  for (let i = 0; i < 21; i++) {
+    await db.run('INSERT INTO bookmark_comments VALUES (?,?,?,?,?,?)',
+      [crypto.randomUUID(), 'github', 'owner', 'admin', `Earlier comment ${i}`, '2025-01-01T00:00:00.000Z'])
+  }
+  const first = await (await request(path)).json()
+  assert.equal(first.comments.length, 20)
+  assert.equal(first.comments[0].id, comment.id)
+  const secondUrl = `${path}?before=${encodeURIComponent(first.nextCursor)}`
+  await request(`${path}/${first.comments.at(-1).id}`, 'DELETE', undefined, owner)
+  const second = await (await request(secondUrl)).json()
+  assert.equal(second.comments.length, 2)
+  assert.equal(second.nextCursor, null)
+  assert.equal(new Set([...first.comments, ...second.comments].map(row => row.id)).size, 22)
+  assert.equal((await request('/api/bookmarks/gitlab/comments')).status, 404)
+
+  await request('/api/settings', 'PATCH', { siteMode: 'private' }, owner)
+  assert.equal((await request(path)).status, 401)
+  assert.equal((await request(path, 'GET', undefined, member)).status, 200)
+  const tag = await db.get<{ id: string }>('SELECT tag_id AS id FROM bookmark_tags WHERE bookmark_id = ?', ['github'])
+  assert.equal((await request('/api/me/preferences', 'PATCH', { blockedTagIds: [tag!.id] }, member)).status, 200)
+  assert.equal((await request(path, 'GET', undefined, member)).status, 404)
+  assert.equal((await request('/api/bookmarks/github', 'PATCH', { title: 'GitHub updated' }, owner)).status, 200)
+  const journal = await (await request('/api/operations', 'GET', undefined, owner)).json()
+  assert.equal((await request(`/api/operations/${journal.operations[0].id}/revert`, 'POST', undefined, owner)).status, 200)
+  assert.equal((await (await request(path, 'GET', undefined, owner)).json()).comments[0].id, comment.id)
+  assert.equal((await db.get<{ total: number }>('SELECT COUNT(*) AS total FROM bookmark_comment_revert_stash'))!.total, 0)
+  assert.equal((await request('/api/bookmarks/github', 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await db.get<{ total: number }>('SELECT COUNT(*) AS total FROM bookmark_comments'))!.total, 0)
+})
+
+test('comment likes are unique per account and paginate by votes then newest first', async t => {
+  const { db, request, login } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const account = { username: 'voter', password: 'discussion-password' }
+  const created = await request('/api/users', 'POST', account, owner)
+  assert.equal(created.status, 201)
+  const { user } = await created.json()
+  const member = (await request('/api/auth/login', 'POST', account)).headers.get('set-cookie')!.split(';')[0]
+  const path = '/api/bookmarks/github/comments'
+  const comments = await Promise.all(Array.from({ length: 22 }, async (_, index) => {
+    const id = crypto.randomUUID()
+    await db.run('INSERT INTO bookmark_comments VALUES (?,?,?,?,?,?)',
+      [id, 'github', 'owner', 'admin', `Comment ${index}`, new Date(Date.UTC(2025, 0, index + 1)).toISOString()])
+    return id
+  }))
+  const [older, newer] = comments
+  const vote = (id: string, method: string, cookie?: string) => request(`${path}/${id}/like`, method, undefined, cookie)
+  assert.equal((await vote(older, 'PUT')).status, 401)
+  assert.equal((await request(`/api/bookmarks/notion/comments/${older}/like`, 'PUT', undefined, owner)).status, 404)
+  const repeated = await Promise.all([vote(older, 'PUT', owner), vote(older, 'PUT', owner)])
+  assert.deepEqual(repeated.map(response => response.status), [200, 200])
+  assert.equal((await vote(newer, 'PUT', member)).status, 200)
+
+  async function page(cookie?: string, cursor?: string | null): Promise<{
+    comments: Array<{ id: string; likeCount: number; liked: boolean; userId?: string }>; nextCursor: string | null;
+  }> {
+    return (await request(cursor ? `${path}?before=${encodeURIComponent(cursor)}` : path, 'GET', undefined, cookie)).json()
+  }
+  let result = await page(owner)
+  assert.deepEqual(result.comments.slice(0, 3).map(row => [row.id, row.likeCount, row.liked]), [
+    [newer, 1, false], [older, 1, true], [comments[21], 0, false],
+  ])
+  const guest = await page()
+  assert.equal(guest.comments[0].likeCount, 1)
+  assert.equal(guest.comments[0].liked, false)
+  assert.equal(guest.comments[0].userId, undefined)
+  assert.ok(result.nextCursor)
+  const second = await page(owner, result.nextCursor)
+  assert.deepEqual(second.comments.map(row => row.id), [comments[3], comments[2]])
+  assert.equal(second.nextCursor, null)
+
+  assert.equal((await vote(older, 'PUT', member)).status, 200)
+  result = await page(member)
+  assert.deepEqual(result.comments.slice(0, 2).map(row => [row.id, row.likeCount, row.liked]), [
+    [older, 2, true], [newer, 1, true],
+  ])
+  await request('/api/bookmarks/github', 'PATCH', { title: 'GitHub updated' }, owner)
+  const journal = await (await request('/api/operations', 'GET', undefined, owner)).json()
+  assert.equal((await request(`/api/operations/${journal.operations[0].id}/revert`, 'POST', undefined, owner)).status, 200)
+  assert.equal((await page(owner)).comments[0].likeCount, 2)
+  assert.equal((await db.all('SELECT * FROM bookmark_comment_like_revert_stash')).length, 0)
+
+  assert.equal((await vote(older, 'DELETE', owner)).status, 200)
+  assert.equal((await vote(older, 'DELETE', owner)).status, 200)
+  result = await page(owner)
+  assert.deepEqual(result.comments.slice(0, 2).map(row => [row.id, row.likeCount, row.liked]), [
+    [newer, 1, false], [older, 1, false],
+  ])
+  assert.equal((await request(`${path}/${older}`, 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await db.all('SELECT * FROM bookmark_comment_likes WHERE comment_id = ?', [older])).length, 0)
+  assert.equal((await request(`/api/users/${user.id}`, 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await page()).comments[0].id, comments[21])
+  assert.equal((await db.all('SELECT * FROM bookmark_comment_likes')).length, 0)
+})
+
+test('snapshots use the stored public URL, coalesce requests, and are unavailable in private mode', async t => {
+  const image = Uint8Array.from([255, 216, 255, 224, 255, 217])
+  let calls = 0
+  const provider: typeof fetch = async (endpoint, init) => {
+    calls++
+    assert.equal(String(endpoint), `https://api.cloudflare.com/client/v4/accounts/${'1'.repeat(32)}/browser-rendering/screenshot`)
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-token')
+    assert.equal(JSON.parse(String(init?.body)).url, 'https://github.com/')
+    return new Response(image, { headers: { 'Content-Type': 'image/jpeg' } })
+  }
+  const resolveBookmarkSnapshot = createBookmarkSnapshotResolver('1'.repeat(32), 'test-token', provider)
+  const { db, request, login } = setup({ resolveBookmarkSnapshot })
+  t.after(() => db.close())
+  const path = '/api/bookmarks/github/snapshot?url=https://example.org/'
+  const responses = await Promise.all([request(path), request(path)])
+  for (const response of responses) {
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'image/jpeg')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), image)
+  }
+  assert.equal((await request(path)).status, 200)
+  assert.equal(calls, 1)
+  const owner = await login()
+  await request('/api/settings', 'PATCH', { siteMode: 'private' }, owner)
+  assert.equal((await request(path)).status, 401)
+  assert.equal((await request(path, 'GET', undefined, owner)).status, 404)
+  assert.equal(calls, 1)
 })
 
 test('admin writes require a signed cookie and same-origin requests', async t => {
@@ -255,10 +454,25 @@ test('Cloudflare migration and local initialization produce the same schema and 
   migration.exec(readFileSync(new URL('../migrations/0010_user_groups.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0011_scoped_pin_permissions.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0012_group_site_permissions.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0013_bookmark_comments.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0014_bookmark_comment_likes.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0015_bookmark_votes.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0016_account_management.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0017_user_levels.sql', import.meta.url), 'utf8'))
   for (const table of ['settings', 'categories', 'submissions', 'bookmarks', 'tags', 'bookmark_tags', 'submission_tags', 'users', 'user_groups', 'user_group_members', 'bookmark_categories', 'submission_categories', 'bookmark_editors', 'user_blocked_tags', 'owner_auth', 'operations', 'operation_changes', 'operation_tag_changes', 'operation_submission_changes', 'bookmark_revisions', 'operation_guards', 'operation_category_changes', 'user_favorites', 'favorite_revert_stash']) {
     assert.deepEqual(await local.all(`PRAGMA table_info(${table})`), migration.prepare(`PRAGMA table_info(${table})`).all())
   }
   for (const sql of [
+    'SELECT * FROM bookmark_comments ORDER BY id',
+    'SELECT * FROM bookmark_comment_revert_stash ORDER BY guard_id,id',
+    'SELECT * FROM bookmark_comment_likes ORDER BY comment_id,user_id',
+    'SELECT * FROM bookmark_comment_like_revert_stash ORDER BY guard_id,comment_id,user_id',
+    'SELECT * FROM bookmark_votes ORDER BY bookmark_id,user_id',
+    'SELECT * FROM bookmark_vote_revert_stash ORDER BY guard_id,bookmark_id,user_id',
+    'SELECT * FROM account_admin_events ORDER BY id',
+    'SELECT * FROM user_levels ORDER BY user_id',
+    'SELECT * FROM user_level_progress ORDER BY user_id',
+    'SELECT id,submitter_id FROM submissions ORDER BY id',
     'SELECT * FROM settings ORDER BY key',
     'SELECT * FROM categories ORDER BY id',
     'SELECT id,title,url,description,category_id,clicks,pinned,source_submission_id,created_by,icon_url FROM bookmarks ORDER BY id',

@@ -96,8 +96,9 @@ test('a failed icon preference save rolls back the switch, prevents concurrent c
     await expect(control).toHaveAttribute('aria-checked', 'false');
     await expect(control).toHaveAttribute('aria-busy', 'true');
     await expect(control).toBeDisabled();
-    await page.getByRole('button', { name: '用户权限', exact: true }).click();
-    await expect(page.getByRole('switch', { name: '允许用户添加书签', exact: true })).toBeDisabled();
+    await page.getByRole('button', { name: '访问模式', exact: true }).click();
+    const privateMode = page.getByRole('radio', { name: /私人模式/ });
+    await expect(privateMode).toBeDisabled();
 
     release.resolve();
     expect((await failed).status()).toBe(503);
@@ -105,7 +106,7 @@ test('a failed icon preference save rolls back the switch, prevents concurrent c
     await expect(control).toHaveAttribute('aria-checked', 'true');
     await expect(control).toHaveAttribute('aria-busy', 'false');
     await expect(control).toBeEnabled();
-    await expect(page.getByRole('switch', { name: '允许用户添加书签', exact: true })).toBeEnabled();
+    await expect(privateMode).toBeEnabled();
     expect(await settings(context.request)).toEqual({ ...original, cacheSiteIcons: true });
 
     await toggleIconCache(page, control, false);

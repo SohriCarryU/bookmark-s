@@ -4,13 +4,17 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import type { Database, Statement } from './db.js'
 import { hashPassword, verifyPassword } from './password.js'
 import { ApiError } from './errors.js'
-import { auditedMutation, listOperations, operationDetail, revertOperation } from './audit.js'
+import { auditedMutation, bookmarkHistory, listOperations, operationDetail, revertOperation } from './audit.js'
 import { RateLimiter, RateLimitError } from './rate-limit.js'
-import { customSiteIconUrl, siteIconCacheVersion, siteIconOrigin } from '../shared/site-icons.js'
+import { customSiteIconUrl, publicIconUrl, siteIconCacheVersion, siteIconOrigin } from '../shared/site-icons.js'
 import type { SiteIconResolver } from './site-icons.js'
+import type { BookmarkSnapshotResolver } from './bookmark-snapshot.js'
 import type { WebDavBackupService } from './webdav-backup.js'
 import type { S3BackupService } from './s3-backup.js'
-import { allPermissions, permissionKeys, type PermissionKey } from '../shared/permissions.js'
+import { allPermissions, permissionKeys, unlimitedQuotaPermission, type PermissionKey } from '../shared/permissions.js'
+import { compareBookmarkPopularity, type BookmarkRanking } from '../shared/bookmark-ranking.js'
+import { getCommentQuota, getLevelProgress, levelLimitSql, recordEarnedLevel } from './user-levels.js'
+import { levelLimits, type LevelProgress } from '../shared/user-levels.js'
 
 export interface AppConfig {
   adminUsername: string
@@ -22,6 +26,7 @@ export interface AppConfig {
   clientIp?: (context: Context) => string
   /** Runtime-specific public-network transport and a bounded icon cache. */
   resolveSiteIcon?: SiteIconResolver
+  resolveBookmarkSnapshot?: BookmarkSnapshotResolver
   webdav?: WebDavBackupService
   s3?: S3BackupService
 }
@@ -50,6 +55,7 @@ interface Bookmark {
   tags: Tag[]
 }
 interface Tag { id: string; name: string }
+interface BookmarkComment { id: string; authorId: string; authorName: string; body: string; createdAt: string }
 interface TagInput { name: string; normalizedName: string }
 interface Submission extends Omit<Bookmark, 'clicks' | 'pinned' | 'pinnedCategoryIds' | 'editedBy' | 'iconUrl'> {
   status: 'pending' | 'approved' | 'rejected'
@@ -78,14 +84,20 @@ interface UserGroup extends UserGroupSummary { memberCount: number }
 interface StoredUser extends Pick<User, 'id' | 'username' | 'role'> {
   passwordHash: string
   sessionVersion: number
+  disabledAt: string | null
+}
+interface DirectoryUser extends Pick<User, 'id' | 'username' | 'role'> {
+  createdAt: string | null
+  lastLoginAt: string | null
+  disabledAt: string | null
 }
 interface PasswordState { passwordHash: string; sessionVersion: number }
 export interface SiteSettings {
   siteMode: 'public' | 'private'
   cacheSiteIcons: boolean
 }
-type AppEnv = { Variables: { user: User | null; settings: SiteSettings; visitorId: string; clientIp: string } }
-const userFields = 'id, username, role, password_hash AS passwordHash, session_version AS sessionVersion'
+type AppEnv = { Variables: { user: User | null; settings: SiteSettings; visitorId: string; clientIp: string; accountRevision: number } }
+const userFields = 'id, username, role, password_hash AS passwordHash, session_version AS sessionVersion, disabled_at AS disabledAt'
 const groupPermissionKeys = new Set<string>(permissionKeys)
 function parsePermissions(value: string): PermissionKey[] {
   try {
@@ -266,24 +278,19 @@ export function createApp(db: Database, config: AppConfig) {
       permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault), memberCount: group.memberCount + (group.id === 'group-admin' ? 1 : 0) }))
   }
 
-  async function validateGroupIds(ids: string[]) {
-    const rows = await db.all<{ id: string }>('SELECT id FROM user_groups WHERE id IN (SELECT value FROM json_each(?))', [JSON.stringify(ids)])
-    if (rows.length !== ids.length) throw new ApiError('选择的用户组不存在', 404)
-  }
-
   async function defaultGroupIds() {
     const groups = await db.all<{ id: string }>('SELECT id FROM user_groups WHERE is_default = 1 ORDER BY name,id')
     if (!groups.length) throw new ApiError('请先设置至少一个默认用户组', 409)
     return groups.map(group => group.id)
   }
 
-  async function buildUser(user: Pick<User, 'id' | 'username' | 'role'>, settings: SiteSettings): Promise<User> {
+  async function buildUser(user: Pick<User, 'id' | 'username'>): Promise<User> {
     const groups = user.id === owner.id ? [] : await groupsForUser(user.id)
     const permissions = new Set<PermissionKey>()
     if (user.id === owner.id) allPermissions.forEach(permission => permissions.add(permission))
     for (const group of groups) group.permissions.forEach(permission => permissions.add(permission))
     return {
-      id: user.id, username: user.username, role: user.role === 'admin' || groups.some(group => group.id === 'group-admin') || user.id === owner.id ? 'admin' : 'user',
+      id: user.id, username: user.username, role: groups.some(group => group.id === 'group-admin') || user.id === owner.id ? 'admin' : 'user',
       canAddBookmarks: permissions.has('add_bookmarks'),
       canPinCategoryBookmarks: permissions.has('pin_category_bookmarks'),
       canPinAllBookmarks: permissions.has('pin_all_bookmarks'),
@@ -294,6 +301,69 @@ export function createApp(db: Database, config: AppConfig) {
 
   function hasPermission(user: User, permission: PermissionKey) {
     return user.isOwner || (user.permissions ?? []).includes(permission)
+  }
+
+  async function accountLevelProgress(user: User): Promise<LevelProgress | undefined> {
+    const progress = await getLevelProgress(db, user.id)
+    return progress && { ...progress, level: hasPermission(user, unlimitedQuotaPermission) ? 4 : progress.level }
+  }
+
+  function publicGroup<T extends UserGroupSummary>(group: T, viewer: User) {
+    if (hasPermission(viewer, unlimitedQuotaPermission)) return group
+    return { ...group, permissions: group.permissions.filter(permission => permission !== unlimitedQuotaPermission) }
+  }
+
+  function publicAccount(user: User, viewer: User): User {
+    if (hasPermission(viewer, unlimitedQuotaPermission)) return user
+    return { ...user, permissions: user.permissions?.filter(permission => permission !== unlimitedQuotaPermission),
+      groups: user.groups?.map(group => publicGroup(group, viewer)) }
+  }
+
+  function canAssignGroup(actor: User, group: Pick<UserGroup, 'id' | 'permissions'>) {
+    return actor.isOwner || (group.id !== 'group-admin' && group.permissions.every(permission => hasPermission(actor, permission)))
+  }
+
+  function canManageAccount(actor: User, target: User) {
+    return !target.isOwner && target.id !== actor.id
+      && (actor.isOwner || (target.role !== 'admin' && (target.groups ?? []).every(group => canAssignGroup(actor, group))))
+  }
+
+  async function assertAssignableGroups(actor: User, ids: string[]) {
+    const groups = (await listGroups()).filter(group => ids.includes(group.id))
+    if (groups.length !== ids.length) throw new ApiError('选择的用户组不存在', 404)
+    if (groups.some(group => !canAssignGroup(actor, group))) {
+      throw new ApiError('你没有分配所选用户组的权限', 403)
+    }
+  }
+
+  function accountEvent(c: Context<AppEnv>, scope: 'user' | 'group', action: string, target: string): Statement {
+    return {
+      sql: 'INSERT INTO account_admin_events (id,scope,action,actor_name,target_name) VALUES (?,?,?,?,?)',
+      params: [crypto.randomUUID(), scope, action, c.get('user')!.username, target],
+    }
+  }
+
+  async function saveAccountChanges(c: Context<AppEnv>, statements: Statement[], options: { checkRevision?: boolean; userId?: string } = {}) {
+    const checkRevision = options.checkRevision || !c.get('user')!.isOwner
+    const id = crypto.randomUUID()
+    try {
+      if (!checkRevision && !options.userId) return await db.batch(statements)
+      // Check the same policy revision that was read before authentication.
+      // The guard and writes share one transaction in both SQLite and D1.
+      await db.batch([
+        { sql: `INSERT INTO operation_guards (id,valid) SELECT ?,
+            (? = 0 OR (SELECT COALESCE(MAX(rowid),0) FROM account_admin_events) = ?)
+            AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?))`,
+          params: [id, checkRevision ? 1 : 0, c.get('accountRevision'), options.userId ?? null, options.userId ?? null] },
+        ...statements,
+        { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [id] },
+      ])
+    } catch (error) {
+      if (error instanceof Error && /AUDIT_REVERT_CONFLICT|FOREIGN KEY constraint/.test(error.message)) {
+        throw new ApiError('账号或用户组已被其他管理员修改，请刷新后重试', 409)
+      }
+      throw error
+    }
   }
 
   function rateLimit(c: Context<AppEnv>, purpose: string, max: number, seconds: number) {
@@ -318,7 +388,7 @@ export function createApp(db: Database, config: AppConfig) {
     return { id, cookie: `${payload}.${signature}` }
   }
 
-  async function getUser(c: Context, settings: SiteSettings) {
+  async function getUser(c: Context) {
     const token = getCookie(c, COOKIE_NAME)
     if (!token || token.length > 2048) return null
     try {
@@ -336,8 +406,8 @@ export function createApp(db: Database, config: AppConfig) {
       }
       if (typeof session.id !== 'string' || !Number.isInteger(session.version)) return null
       const user = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [session.id])
-      if (!user || user.sessionVersion !== session.version) return null
-      return await buildUser(user, settings)
+      if (!user || user.disabledAt || user.sessionVersion !== session.version) return null
+      return await buildUser(user)
     } catch { return null }
   }
 
@@ -412,6 +482,21 @@ export function createApp(db: Database, config: AppConfig) {
     return asBookmark((await withTags([bookmark], 'bookmark'))[0])
   }
 
+  async function visibleBookmark(c: Context<AppEnv>) {
+    const user = c.get('user')
+    const bookmark = await db.get<{ id: string; url: string }>(`
+      SELECT id,url FROM bookmarks WHERE id = ? AND NOT EXISTS (
+        SELECT 1 FROM bookmark_tags AS tags JOIN user_blocked_tags AS blocked ON blocked.tag_id = tags.tag_id
+        WHERE tags.bookmark_id = bookmarks.id AND blocked.user_id = ?
+      )`, [c.req.param('id'), user?.id ?? null])
+    if (!bookmark) throw new ApiError('这个书签不存在', 404)
+    return bookmark
+  }
+
+  function publicComment({ authorId, liked = 0, likeCount = 0, ...comment }: BookmarkComment & { liked?: number; likeCount?: number }, user: User | null) {
+    return { ...comment, liked: Boolean(liked), likeCount, canDelete: !!user && (user.id === authorId || hasPermission(user, 'delete_bookmarks')) }
+  }
+
   async function withTags<T extends { id: string }>(records: T[], table: 'bookmark' | 'submission'): Promise<Array<T & { tags: Tag[] }>> {
     if (!records.length) return []
     const assignments = await db.all<Tag & { recordId: string }>(
@@ -479,7 +564,11 @@ export function createApp(db: Database, config: AppConfig) {
       if (c.req.header('sec-fetch-site') === 'cross-site') throw new ApiError('不允许跨站提交', 403)
     }
     const settings = await getSettings()
-    const user = await getUser(c, settings)
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && /^\/api\/(users|user-groups)(\/|$)/.test(c.req.path)) {
+      const revision = await db.get<{ revision: number }>('SELECT COALESCE(MAX(rowid),0) AS revision FROM account_admin_events')
+      c.set('accountRevision', revision?.revision ?? 0)
+    }
+    const user = await getUser(c)
     c.set('user', user)
     c.set('settings', settings)
     c.set('clientIp', config.clientIp?.(c) || 'local')
@@ -506,24 +595,46 @@ export function createApp(db: Database, config: AppConfig) {
       ...settings, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
       stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
     })
-    const [categories, records, blockedTagIds, favorites] = await Promise.all([
+    const [categories, records, blockedTagIds, favorites, rankings, levelProgress] = await Promise.all([
       db.all<Category>(`SELECT ${categoryFields} FROM categories ORDER BY sort_order, name`),
-      db.all<Bookmark>(`SELECT ${bookmarkFields} FROM bookmarks ORDER BY pinned DESC, clicks DESC, created_at DESC, id`),
+      db.all<Bookmark>(`SELECT ${bookmarkFields} FROM bookmarks`),
       user ? blockedTags(user.id) : Promise.resolve([] as string[]),
       user ? db.all<{ bookmarkId: string }>('SELECT bookmark_id AS bookmarkId FROM user_favorites WHERE user_id = ? ORDER BY created_at DESC,bookmark_id', [user.id]) : Promise.resolve([]),
+      db.all<BookmarkRanking & { id: string }>(`
+        SELECT bookmarks.id, COALESCE(votes.likes, 0) AS likes, COALESCE(votes.dislikes, 0) AS dislikes,
+          COALESCE(votes.vote, 0) AS vote,
+          COALESCE((
+            SELECT MAX(op.created_at) FROM operation_changes AS changes
+            JOIN operations AS op ON op.id = changes.operation_id
+            LEFT JOIN operations AS source ON source.id = op.revert_of
+            WHERE changes.bookmark_id = bookmarks.id AND changes.before_json IS NOT NULL AND changes.after_json IS NOT NULL
+              AND COALESCE(source.action, op.action) IN ('edit', 'batch_tags', 'tag_rename', 'tag_delete', 'category_edit', 'category_delete')
+          ), bookmarks.created_at) AS editedAt
+        FROM bookmarks
+        LEFT JOIN (
+          SELECT bookmark_id, SUM(vote = 1) AS likes, SUM(vote = -1) AS dislikes,
+            MAX(CASE WHEN user_id = ? THEN vote END) AS vote
+          FROM bookmark_votes GROUP BY bookmark_id
+        ) AS votes ON votes.bookmark_id = bookmarks.id`, [user?.id ?? null]),
+      user ? accountLevelProgress(user) : undefined,
     ])
     const blocked = new Set(blockedTagIds)
     const bookmarks = (await withTags(records, 'bookmark')).filter(bookmark => !bookmark.tags.some(tag => blocked.has(tag.id))).map(asBookmark)
     const visibleIds = new Set(bookmarks.map(bookmark => bookmark.id))
+    const bookmarkRankings = Object.fromEntries(rankings.filter(({ id }) => visibleIds.has(id)).map(({ id, ...ranking }) => [id, ranking]))
+    bookmarks.sort((a, b) => Number(b.pinned) - Number(a.pinned) || compareBookmarkPopularity(a, b, bookmarkRankings) || a.id.localeCompare(b.id))
     const tags = await listTags(!!user && hasPermission(user, 'manage_tags') && !blocked.size, blocked.size ? bookmarks.map(bookmark => bookmark.id) : undefined)
     return c.json({
       categories,
       bookmarks,
+      bookmarkRankings,
       favoriteBookmarkIds: favorites.filter(favorite => visibleIds.has(favorite.bookmarkId)).map(favorite => favorite.bookmarkId),
       tags,
       user,
+      levelProgress,
       ...settings,
       canViewContent: true,
+      bookmarkSnapshotsEnabled: settings.siteMode === 'public' && !!config.resolveBookmarkSnapshot,
       stats: { totalBookmarks: bookmarks.length, totalClicks: bookmarks.reduce((sum, bookmark) => sum + bookmark.clicks, 0), totalCategories: categories.length },
     })
   })
@@ -573,10 +684,16 @@ export function createApp(db: Database, config: AppConfig) {
         if (!await validOwnerPassword(body.password, stored)) throw new ApiError('用户名或密码不正确', 401)
         user = owner
         version = stored?.sessionVersion
+        await db.run(`INSERT INTO settings (key,value) VALUES ('owner_last_login_at',?)
+          ON CONFLICT(key) DO UPDATE SET value = MAX(value,excluded.value)`, [new Date().toISOString()])
       } else {
         const stored = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE username_key = ?`, [usernameKey(username)])
-        if (!await verifyPassword(body.password, stored?.passwordHash) || !stored) throw new ApiError('用户名或密码不正确', 401)
-        user = await buildUser(stored, c.get('settings'))
+        if (!await verifyPassword(body.password, stored?.passwordHash) || !stored || stored.disabledAt) throw new ApiError('用户名或密码不正确', 401)
+        if (!await db.get(`UPDATE users SET last_login_at = MAX(COALESCE(last_login_at,''),?)
+          WHERE id = ? AND disabled_at IS NULL AND session_version = ? RETURNING id`, [new Date().toISOString(), stored.id, stored.sessionVersion])) {
+          throw new ApiError('用户名或密码不正确', 401)
+        }
+        user = await buildUser(stored)
         version = stored.sessionVersion
       }
     } catch (error) {
@@ -600,6 +717,11 @@ export function createApp(db: Database, config: AppConfig) {
   })
 
   app.get('/api/me/preferences', requireUser, async c => c.json(await preferences(c.get('user')!)))
+  app.get('/api/me/level', requireUser, async c => {
+    const progress = await accountLevelProgress(c.get('user')!)
+    if (!progress) throw new ApiError('登录已失效，请重新登录', 401)
+    return c.json(progress)
+  })
 
   app.on(['PUT', 'DELETE'], '/api/me/favorites/:bookmarkId', requireUser, async c => {
     // This resource is always owned by the authenticated account, never a body field.
@@ -615,13 +737,18 @@ export function createApp(db: Database, config: AppConfig) {
     }
     // Resolve both bookmark existence and account deletion inside the write.
     // The no-op update makes retries idempotent without changing the first saved date.
+    const unlimited = Number(hasPermission(user, unlimitedQuotaPermission))
     const saved = await db.get<{ bookmarkId: string }>(`INSERT INTO user_favorites (user_id,bookmark_id)
-      SELECT ?,id FROM bookmarks WHERE id = ? AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ?))
+      SELECT ?,id FROM bookmarks WHERE id = ? AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL))
+        AND (? OR EXISTS (SELECT 1 FROM user_favorites WHERE user_id = ? AND bookmark_id = bookmarks.id)
+          OR (SELECT COUNT(*) FROM user_favorites WHERE user_id = ?) < ${levelLimitSql('favorites')})
       ON CONFLICT(user_id,bookmark_id) DO UPDATE SET bookmark_id = excluded.bookmark_id
-      RETURNING bookmark_id AS bookmarkId`, [user.id, bookmarkId, user.id, user.id])
+      RETURNING bookmark_id AS bookmarkId`, [user.id, bookmarkId, user.id, user.id, unlimited, user.id, user.id, user.id])
     if (!saved) {
-      if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ?', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
-      throw new ApiError('这个书签不存在', 404)
+      if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ? AND disabled_at IS NULL', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
+      if (!await db.get('SELECT id FROM bookmarks WHERE id = ?', [bookmarkId])) throw new ApiError('这个书签不存在', 404)
+      const progress = await getLevelProgress(db, user.id)
+      throw new ApiError(`个人收藏已达当前等级的 ${levelLimits[progress?.level ?? 0].favorites} 个上限，请先取消收藏或升级`, 409)
     }
     return c.json({ bookmarkId, favorited: true })
   })
@@ -718,12 +845,67 @@ export function createApp(db: Database, config: AppConfig) {
     return c.json(await getSettings())
   })
 
+  app.get('/api/users/directory', requirePermission('manage_users'), async c => {
+    const actor = c.get('user')!
+    const query = usernameKey(stringField(c.req.query('q'), '搜索关键词', 100, false))
+    const group = stringField(c.req.query('group'), '用户组', 100, false)
+    const status = c.req.query('status') ?? ''
+    const sort = c.req.query('sort') ?? 'name'
+    const requestedPage = Number(c.req.query('page') ?? 1)
+    if (!Number.isInteger(requestedPage) || requestedPage < 1 || requestedPage > 1_000_000
+      || !['', 'active', 'suspended'].includes(status) || !['name', 'recent', 'login'].includes(sort)) throw new ApiError('账号筛选参数不正确')
+    const directory = `WITH directory AS (
+      SELECT 'owner' AS id, ? AS username, ? AS username_key, 'admin' AS role, NULL AS createdAt,
+        (SELECT value FROM settings WHERE key = 'owner_last_login_at') AS lastLoginAt, NULL AS disabledAt
+      UNION ALL SELECT id,username,username_key,role,created_at,last_login_at,disabled_at FROM users
+    )`
+    const where = `WHERE instr(username_key,?) > 0
+      AND (? = '' OR (id = 'owner' AND ? = 'group-admin') OR EXISTS (
+        SELECT 1 FROM user_group_members WHERE user_id = directory.id AND group_id = ?
+      )) AND (? = '' OR ((disabledAt IS NULL) = (? = 'active')))`
+    const params = [owner.username, usernameKey(owner.username), query, group, group, group, status, status]
+    const pageSize = 20
+    const [count, summary, groups] = await Promise.all([
+      db.get<{ total: number }>(`${directory} SELECT COUNT(*) AS total FROM directory ${where}`, params),
+      db.get<{ users: number; suspended: number }>('SELECT COUNT(*) + 1 AS users, COUNT(disabled_at) AS suspended FROM users'),
+      listGroups(),
+    ])
+    const total = count?.total ?? 0
+    const page = Math.min(requestedPage, Math.max(1, Math.ceil(total / pageSize)))
+    const order = { name: "(id = 'owner') DESC,", recent: 'createdAt DESC,', login: 'lastLoginAt DESC,' }[sort as 'name' | 'recent' | 'login']
+    const rows = await db.all<DirectoryUser>(`${directory}
+      SELECT id,username,role,createdAt,lastLoginAt,disabledAt FROM directory ${where}
+      ORDER BY ${order} username_key,id LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize])
+    const users = await Promise.all(rows.map(async row => {
+      const user = await buildUser(row)
+      return { ...publicAccount(user, actor), createdAt: row.createdAt, lastLoginAt: row.lastLoginAt, disabledAt: row.disabledAt, manageable: canManageAccount(actor, user) }
+    }))
+    return c.json({ users, groups: groups.map(group => ({ ...publicGroup(group, actor), assignable: canAssignGroup(actor, group) })), summary, total, page, pageSize })
+  })
+
+  app.get('/api/users/activity', requireUser, async c => {
+    const actor = c.get('user')!
+    const scopes = [hasPermission(actor, 'manage_users') ? 'user' : '', hasPermission(actor, 'manage_groups') ? 'group' : '']
+    if (!scopes.some(Boolean)) throw new ApiError('当前账户没有查看管理日志的权限', 403)
+    const requestedPage = Number(c.req.query('page') ?? 1)
+    if (!Number.isInteger(requestedPage) || requestedPage < 1 || requestedPage > 1_000_000) throw new ApiError('分页参数不正确')
+    const count = await db.get<{ total: number }>('SELECT COUNT(*) AS total FROM account_admin_events WHERE scope IN (?,?)', scopes)
+    const total = count?.total ?? 0
+    const pageSize = 20
+    const page = Math.min(requestedPage, Math.max(1, Math.ceil(total / pageSize)))
+    const events = await db.all(`SELECT id,scope,action,actor_name AS actorName,target_name AS targetName,created_at AS createdAt
+      FROM account_admin_events WHERE scope IN (?,?) ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?`,
+    [...scopes, pageSize, (page - 1) * pageSize])
+    return c.json({ events, total, page, pageSize })
+  })
+
   app.get('/api/users', requirePermission('manage_users'), async c => {
     const query = usernameKey(stringField(c.req.query('q'), '搜索关键词', 100, false))
     const role = c.req.query('role') === undefined ? undefined : roleField(c.req.query('role'))
     const users = await db.all<StoredUser>(`SELECT ${userFields} FROM users ORDER BY created_at, username_key, id`)
-    return c.json({ users: [owner, ...(await Promise.all(users.map(user => buildUser(user, c.get('settings')))))]
-      .filter(user => (!role || user.role === role) && usernameKey(user.username).includes(query)) })
+    return c.json({ users: [owner, ...(await Promise.all(users.map(user => buildUser(user))))]
+      .filter(user => (!role || user.role === role) && usernameKey(user.username).includes(query))
+      .map(user => publicAccount(user, c.get('user')!)) })
   })
 
   app.post('/api/users', requirePermission('manage_users'), async c => {
@@ -741,23 +923,28 @@ export function createApp(db: Database, config: AppConfig) {
     const groupIds = body.groupIds === undefined
       ? body.role === 'admin' ? ['group-admin'] : await defaultGroupIds()
       : groupIdsField(body.groupIds)
-    await validateGroupIds(groupIds)
+    await assertAssignableGroups(c.get('user')!, groupIds)
     const id = crypto.randomUUID()
     const passwordHash = await hashPassword(password)
-    await db.batch([
+    await saveAccountChanges(c, [
       { sql: 'INSERT INTO users (id,username,username_key,password_hash,role,can_add_bookmarks) VALUES (?,?,?,?,?,?)', params: [id, username, key, passwordHash, 'user', 0] },
       ...groupIds.map(groupId => ({ sql: 'INSERT INTO user_group_members (user_id,group_id) VALUES (?,?)', params: [id, groupId] })),
+      accountEvent(c, 'user', 'create', username),
     ])
-    return c.json({ user: await buildUser({ id, username, role: groupIds.includes('group-admin') ? 'admin' : 'user' }, c.get('settings')) }, 201)
+    return c.json({ user: await buildUser({ id, username }) }, 201)
   })
 
   app.patch('/api/users/:id', requirePermission('manage_users'), async c => {
     const id = c.req.param('id')!
-    if (id === owner.id) throw new ApiError('内置管理员由服务器配置管理，不能在此修改', 403)
+    const actor = c.get('user')!
+    if (id === owner.id || id === actor.id) throw new ApiError('不能在此修改内置管理员或当前账号', 403)
     const existing = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [id])
     if (!existing) throw new ApiError('这个用户不存在', 404)
+    if (!canManageAccount(actor, await buildUser(existing))) throw new ApiError('你没有管理此账号的权限', 403)
     const body = await readBody(c)
-    if (!Object.keys(body).length || Object.keys(body).some(key => !['role', 'groupIds', 'password'].includes(key))) throw new ApiError('没有可更新的用户字段')
+    if (!Object.keys(body).length || Object.keys(body).some(key => !['role', 'groupIds', 'password', 'status', 'revokeSessions'].includes(key))) throw new ApiError('没有可更新的用户字段')
+    if ('status' in body && body.status !== 'active' && body.status !== 'suspended') throw new ApiError('请选择有效的账号状态')
+    if ('revokeSessions' in body && body.revokeSessions !== true) throw new ApiError('请选择有效的会话操作')
     const updates: string[] = []
     const values: unknown[] = []
     if (body.role !== undefined) {
@@ -768,31 +955,54 @@ export function createApp(db: Database, config: AppConfig) {
     const groupIds = body.groupIds === undefined
       ? body.role === undefined ? undefined : body.role === 'admin' ? ['group-admin'] : await defaultGroupIds()
       : groupIdsField(body.groupIds)
-    if (groupIds) await validateGroupIds(groupIds)
+    if (groupIds) await assertAssignableGroups(actor, groupIds)
+    const events: Statement[] = []
     if ('password' in body) {
-      updates.push('password_hash = ?', 'session_version = session_version + 1')
+      updates.push('password_hash = ?')
       values.push(await hashPassword(passwordField(body.password)))
+      events.push(accountEvent(c, 'user', 'password_reset', existing.username))
     }
-    if (updates.length) await db.run(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, [...values, id])
-    if (groupIds) await db.batch([
+    const statusChanged = body.status !== undefined && (body.status === 'suspended') !== Boolean(existing.disabledAt)
+    if (statusChanged) {
+      updates.push('disabled_at = ?')
+      values.push(body.status === 'suspended' ? new Date().toISOString() : null)
+      events.push(accountEvent(c, 'user', body.status === 'suspended' ? 'suspend' : 'activate', existing.username))
+    }
+    if (statusChanged || 'password' in body || body.revokeSessions) updates.push('session_version = session_version + 1')
+    if (body.revokeSessions) events.push(accountEvent(c, 'user', 'revoke_sessions', existing.username))
+    if (groupIds) events.push(accountEvent(c, 'user', 'groups_update', existing.username))
+    const statements: Statement[] = []
+    if (updates.length) statements.push({ sql: `UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params: [...values, id] })
+    if (groupIds) statements.push(
       { sql: 'DELETE FROM user_group_members WHERE user_id = ?', params: [id] },
       ...groupIds.map(groupId => ({ sql: 'INSERT INTO user_group_members (user_id,group_id) VALUES (?,?)', params: [id, groupId] })),
-    ])
+    )
+    if (statements.length) await saveAccountChanges(c, [...statements, ...events], { checkRevision: Boolean(groupIds || 'status' in body), userId: id })
     const updated = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [id])
     if (!updated) throw new ApiError('这个用户不存在', 404)
-    return c.json({ user: await buildUser(updated, c.get('settings')) })
+    return c.json({ user: await buildUser(updated) })
   })
 
   app.delete('/api/users/:id', requirePermission('manage_users'), async c => {
     const id = c.req.param('id')!
     if (id === owner.id) throw new ApiError('不能删除内置管理员', 403)
     if (id === c.get('user')!.id) throw new ApiError('不能删除当前登录的账户', 403)
-    const deleted = await db.get<{ id: string }>('DELETE FROM users WHERE id = ? RETURNING id', [id])
-    if (!deleted) throw new ApiError('这个用户不存在', 404)
+    const existing = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [id])
+    if (!existing) throw new ApiError('这个用户不存在', 404)
+    if (!canManageAccount(c.get('user')!, await buildUser(existing))) throw new ApiError('你没有管理此账号的权限', 403)
+    await saveAccountChanges(c, [
+      { sql: 'DELETE FROM users WHERE id = ?', params: [id] },
+      accountEvent(c, 'user', 'delete', existing.username),
+    ], { checkRevision: true })
     return c.json({ ok: true })
   })
 
-  app.get('/api/user-groups', requirePermission('manage_groups'), async c => c.json({ groups: await listGroups() }))
+  app.get('/api/user-groups', requirePermission('manage_groups'), async c => {
+    const actor = c.get('user')!
+    return c.json({ groups: (await listGroups()).map(group => ({
+      ...publicGroup(group, actor), manageable: canAssignGroup(actor, group),
+    })) })
+  })
 
   app.post('/api/user-groups', requirePermission('manage_groups'), async c => {
     const body = await readBody(c)
@@ -800,10 +1010,14 @@ export function createApp(db: Database, config: AppConfig) {
     const name = stringField(body.name, '用户组名称', 40)
     const description = stringField(body.description, '用户组说明', 160, false)
     const permissions = permissionsField(body.permissions ?? [])
+    if (!permissions.every(permission => hasPermission(c.get('user')!, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
     if (body.isDefault !== undefined && typeof body.isDefault !== 'boolean') throw new ApiError('默认用户组格式不正确')
     const id = crypto.randomUUID()
     try {
-      await db.run('INSERT INTO user_groups (id,name,description,permissions,is_default) VALUES (?,?,?,?,?)', [id, name, description, JSON.stringify(permissions), body.isDefault ? 1 : 0])
+      await saveAccountChanges(c, [
+        { sql: 'INSERT INTO user_groups (id,name,description,permissions,is_default) VALUES (?,?,?,?,?)', params: [id, name, description, JSON.stringify(permissions), body.isDefault ? 1 : 0] },
+        accountEvent(c, 'group', 'group_create', name),
+      ])
     } catch (error) {
       if (String(error).includes('UNIQUE constraint failed')) throw new ApiError('这个用户组名称已经存在', 409)
       throw error
@@ -814,16 +1028,23 @@ export function createApp(db: Database, config: AppConfig) {
 
   app.patch('/api/user-groups/:id', requirePermission('manage_groups'), async c => {
     const id = c.req.param('id')!
-    const existing = await db.get<{ id: string; isSystem: number }>('SELECT id,is_system AS isSystem FROM user_groups WHERE id = ?', [id])
+    const existing = (await listGroups()).find(group => group.id === id)
     if (!existing) throw new ApiError('这个用户组不存在', 404)
     const body = await readBody(c)
     if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault'].includes(key))) throw new ApiError('没有可更新的用户组字段')
     if (existing.isSystem && (id !== 'group-user' || Object.keys(body).some(key => key !== 'permissions'))) throw new ApiError('系统用户组仅可调整普通用户组的权限', 403)
+    if (!canAssignGroup(c.get('user')!, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
     const fields: string[] = []
     const values: unknown[] = []
-    if ('name' in body) { fields.push('name = ?'); values.push(stringField(body.name, '用户组名称', 40)) }
+    const name = 'name' in body ? stringField(body.name, '用户组名称', 40) : existing.name
+    if ('name' in body) { fields.push('name = ?'); values.push(name) }
     if ('description' in body) { fields.push('description = ?'); values.push(stringField(body.description, '用户组说明', 160, false)) }
-    if ('permissions' in body) { fields.push('permissions = ?'); values.push(JSON.stringify(permissionsField(body.permissions))) }
+    if ('permissions' in body) {
+      const permissions = permissionsField(body.permissions)
+      if (!permissions.every(permission => hasPermission(c.get('user')!, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
+      fields.push('permissions = ?')
+      values.push(JSON.stringify(permissions))
+    }
     if ('isDefault' in body) {
       if (typeof body.isDefault !== 'boolean') throw new ApiError('默认用户组格式不正确')
       if (!body.isDefault) {
@@ -832,20 +1053,28 @@ export function createApp(db: Database, config: AppConfig) {
       }
       fields.push('is_default = ?'); values.push(body.isDefault ? 1 : 0)
     }
-    try { await db.run(`UPDATE user_groups SET ${fields.join(', ')} WHERE id = ?`, [...values, id]) }
+    try {
+      await saveAccountChanges(c, [
+        { sql: `UPDATE user_groups SET ${fields.join(', ')} WHERE id = ?`, params: [...values, id] },
+        accountEvent(c, 'group', 'group_update', name),
+      ], { checkRevision: true })
+    }
     catch (error) { if (String(error).includes('UNIQUE constraint failed')) throw new ApiError('这个用户组名称已经存在', 409); throw error }
     return c.json({ group: (await listGroups()).find(item => item.id === id)! })
   })
 
   app.delete('/api/user-groups/:id', requirePermission('manage_groups'), async c => {
     const id = c.req.param('id')!
-    const group = await db.get<{ isSystem: number; isDefault: number }>('SELECT is_system AS isSystem,is_default AS isDefault FROM user_groups WHERE id = ?', [id])
+    const group = (await listGroups()).find(item => item.id === id)
     if (!group) throw new ApiError('这个用户组不存在', 404)
     if (group.isSystem) throw new ApiError('系统用户组不可删除', 403)
     if (group.isDefault) throw new ApiError('请先设定其他默认用户组，再删除此用户组', 409)
-    const members = await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM user_group_members WHERE group_id = ?', [id])
-    if ((members?.count ?? 0) > 0) throw new ApiError('该用户组仍有成员，请先为成员调整用户组', 409)
-    await db.run('DELETE FROM user_groups WHERE id = ?', [id])
+    if (!canAssignGroup(c.get('user')!, group)) throw new ApiError('你没有管理此用户组的权限', 403)
+    if (group.memberCount > 0) throw new ApiError('该用户组仍有成员，请先为成员调整用户组', 409)
+    await saveAccountChanges(c, [
+      { sql: 'DELETE FROM user_groups WHERE id = ?', params: [id] },
+      accountEvent(c, 'group', 'group_delete', group.name),
+    ], { checkRevision: true })
     return c.json({ ok: true })
   })
 
@@ -860,6 +1089,122 @@ export function createApp(db: Database, config: AppConfig) {
     const result = await db.get<{ url: string; clicks: number }>('UPDATE bookmarks SET clicks = clicks + 1 WHERE id = ? RETURNING url, clicks', [c.req.param('id')])
     if (!result) throw new ApiError('这个书签不存在', 404)
     return c.json(result)
+  })
+
+  app.on(['PUT', 'DELETE'], '/api/bookmarks/:id/vote', requireUser, async c => {
+    const user = c.get('user')!
+    const bookmark = await visibleBookmark(c)
+    rateLimiter.reserve([{ key: `bookmark-vote:user:${user.id}`, max: 60, seconds: 60 }])
+    if (c.req.method === 'DELETE') {
+      await db.run('DELETE FROM bookmark_votes WHERE bookmark_id = ? AND user_id = ?', [bookmark.id, user.id])
+    } else {
+      const body = await readBody(c)
+      if (Object.keys(body).length !== 1 || (body.vote !== 1 && body.vote !== -1)) throw new ApiError('请选择赞或踩')
+      const saved = await db.get(`INSERT INTO bookmark_votes (bookmark_id,user_id,vote)
+        SELECT id,?,? FROM bookmarks WHERE id = ? AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ?))
+        ON CONFLICT(bookmark_id,user_id) DO UPDATE SET vote = excluded.vote
+        RETURNING bookmark_id`, [user.id, body.vote, bookmark.id, user.id, user.id])
+      if (!saved) {
+        if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ?', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
+        throw new ApiError('这个书签不存在', 404)
+      }
+    }
+    return c.json({ ok: true })
+  })
+
+  app.get('/api/bookmarks/:id/history', requirePermission('view_operations'), async c => c.json(await bookmarkHistory(db, c.req.param('id')!)))
+
+  app.get('/api/bookmarks/:id/snapshot', async c => {
+    const bookmark = await visibleBookmark(c)
+    if (c.get('settings').siteMode !== 'public' || !config.resolveBookmarkSnapshot || !publicIconUrl(bookmark.url)) return c.body(null, 404)
+    const url = new URL(bookmark.url)
+    if (url.port) return c.body(null, 404)
+    rateLimit(c, 'bookmark-snapshot', 30, 60)
+    const image = await config.resolveBookmarkSnapshot(url)
+    if (!image) return c.body(null, 404)
+    c.header('Content-Type', 'image/jpeg')
+    c.header('Cross-Origin-Resource-Policy', 'same-origin')
+    return c.body(new Uint8Array(image))
+  })
+
+  app.get('/api/bookmarks/:id/comments', async c => {
+    const bookmark = await visibleBookmark(c)
+    const user = c.get('user')
+    const before = c.req.query('before')
+    const cursor = before?.match(/^(\d{1,16})\/(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\/([a-f0-9-]{36})$/)
+    if (before !== undefined && (!cursor || !Number.isSafeInteger(Number(cursor[1])))) throw new ApiError('评论分页参数无效')
+    const pageSize = 20
+    const comments = await db.all<BookmarkComment & { likeCount: number; liked: number }>(`
+      WITH ranked AS (
+        SELECT id,author_id AS authorId,author_name AS authorName,body,created_at AS createdAt,
+          (SELECT COUNT(*) FROM bookmark_comment_likes WHERE comment_id = comments.id) AS likeCount
+        FROM bookmark_comments comments WHERE bookmark_id = ?
+      )
+      SELECT ranked.*, EXISTS(
+        SELECT 1 FROM bookmark_comment_likes WHERE comment_id = ranked.id AND user_id = ?
+      ) AS liked FROM ranked
+      ${cursor ? 'WHERE (likeCount,createdAt,id) < (?,?,?)' : ''}
+      ORDER BY likeCount DESC,createdAt DESC,id DESC LIMIT ?`,
+    [bookmark.id, user?.id ?? null, ...(cursor ? [Number(cursor[1]), cursor[2], cursor[3]] : []), pageSize + 1])
+    const last = comments[pageSize - 1]
+    return c.json({
+      comments: comments.slice(0, pageSize).map(comment => publicComment(comment, user)),
+      nextCursor: comments.length > pageSize ? `${last.likeCount}/${last.createdAt}/${last.id}` : null,
+      commentQuota: user ? await getCommentQuota(db, user.id, bookmark.id, hasPermission(user, unlimitedQuotaPermission)) : undefined,
+    })
+  })
+
+  app.post('/api/bookmarks/:id/comments', requireUser, async c => {
+    const user = c.get('user')!
+    const bookmark = await visibleBookmark(c)
+    const body = stringField((await readBody(c)).body, '评论', 1000)
+    rateLimiter.reserve([{ key: `comment:user:${user.id}`, max: 10, seconds: 60 }])
+    const comment = { id: crypto.randomUUID(), authorId: user.id, authorName: user.username, body, createdAt: new Date().toISOString() }
+    const unlimited = hasPermission(user, unlimitedQuotaPermission)
+    const inserted = await db.get(`INSERT INTO bookmark_comments (id,bookmark_id,author_id,author_name,body,created_at)
+      SELECT ?,id,?,?,?,? FROM bookmarks WHERE id = ?
+        AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL))
+        AND (? OR (SELECT COUNT(*) FROM bookmark_comments WHERE bookmark_id = bookmarks.id AND author_id = ?) < ${levelLimitSql('comments')})
+      RETURNING id`,
+    [comment.id, comment.authorId, comment.authorName, comment.body, comment.createdAt, bookmark.id, user.id, user.id, Number(unlimited), user.id, user.id])
+    if (!inserted) {
+      if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ? AND disabled_at IS NULL', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
+      await visibleBookmark(c)
+      const quota = await getCommentQuota(db, user.id, bookmark.id, unlimited)
+      throw new ApiError(`这条书签已达当前等级的 ${quota?.limit ?? 1} 条评论上限，请先删除自己的评论或升级`, 409)
+    }
+    return c.json(publicComment(comment, user), 201)
+  })
+
+  app.delete('/api/bookmarks/:id/comments/:commentId', requireUser, async c => {
+    const user = c.get('user')!
+    const bookmark = await visibleBookmark(c)
+    const commentId = c.req.param('commentId')
+    const comment = await db.get<{ authorId: string }>('SELECT author_id AS authorId FROM bookmark_comments WHERE bookmark_id = ? AND id = ?', [bookmark.id, commentId])
+    if (!comment) throw new ApiError('这条评论不存在', 404)
+    if (comment.authorId !== user.id && !hasPermission(user, 'delete_bookmarks')) throw new ApiError('当前账户没有删除这条评论的权限', 403)
+    await db.run('DELETE FROM bookmark_comments WHERE bookmark_id = ? AND id = ?', [bookmark.id, commentId])
+    return c.json({ ok: true })
+  })
+
+  app.on(['PUT', 'DELETE'], '/api/bookmarks/:id/comments/:commentId/like', requireUser, async c => {
+    const user = c.get('user')!
+    const bookmark = await visibleBookmark(c)
+    const commentId = c.req.param('commentId')
+    if (!await db.get('SELECT id FROM bookmark_comments WHERE id = ? AND bookmark_id = ?', [commentId, bookmark.id])) {
+      throw new ApiError('这条评论不存在', 404)
+    }
+    rateLimiter.reserve([{ key: `comment-like:user:${user.id}`, max: 60, seconds: 60 }])
+    if (c.req.method === 'PUT') {
+      await db.batch([{ sql: `INSERT INTO bookmark_comment_likes (comment_id,user_id)
+        SELECT id,? FROM bookmark_comments WHERE id = ? AND bookmark_id = ?
+          AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL))
+        ON CONFLICT(comment_id,user_id) DO NOTHING`, params: [user.id, commentId, bookmark.id, user.id, user.id] },
+      recordEarnedLevel('(SELECT author_id FROM bookmark_comments WHERE id = ?)', [commentId])])
+    } else {
+      await db.run('DELETE FROM bookmark_comment_likes WHERE comment_id = ? AND user_id = ?', [commentId, user.id])
+    }
+    return c.json({ ok: true })
   })
 
   app.post('/api/bookmarks', requireBookmarkCreator, async c => {
@@ -1122,7 +1467,7 @@ export function createApp(db: Database, config: AppConfig) {
     if (await db.get("SELECT id FROM submissions WHERE url = ? AND status = 'pending'", [url])) throw new ApiError('这个网站已经在审核队列里啦', 409)
     const id = crypto.randomUUID()
     await db.batch([
-      { sql: 'INSERT INTO submissions (id,title,url,description,category_id,created_by) VALUES (?,?,?,?,?,?)', params: [id, title, url, description, categoryId, c.get('user')?.username ?? null] },
+      { sql: 'INSERT INTO submissions (id,title,url,description,category_id,created_by,submitter_id) VALUES (?,?,?,?,?,?,?)', params: [id, title, url, description, categoryId, user?.username ?? null, user?.id ?? null] },
       ...categoryStatements('submission', id, categoryIds),
       ...createTagStatements(tags), assignTagStatement('submission', [id], tags),
     ])
@@ -1169,6 +1514,7 @@ export function createApp(db: Database, config: AppConfig) {
             WHERE bookmarks.id = ?`, params: [bookmarkId],
         }] : [...createTagStatements(tags), assignTagStatement('bookmark', [bookmarkId], tags)]),
         { sql: "UPDATE submissions SET status = 'approved' WHERE id = ? AND status = 'pending'", params: [id] },
+        recordEarnedLevel('(SELECT submitter_id FROM submissions WHERE id = ?)', [id]),
         { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [guard] },
       ])
     } catch (error) {
