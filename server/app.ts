@@ -14,7 +14,10 @@ import type { S3BackupService } from './s3-backup.js'
 import { allPermissions, permissionKeys, unlimitedQuotaPermission, type PermissionKey } from '../shared/permissions.js'
 import { compareBookmarkPopularity, type BookmarkRanking } from '../shared/bookmark-ranking.js'
 import { getCommentQuota, getLevelProgress, levelLimitSql, recordEarnedLevel } from './user-levels.js'
-import { levelLimits, type LevelProgress } from '../shared/user-levels.js'
+import { levelLimits, type EarnedLevel, type LevelProgress, type UserLevel } from '../shared/user-levels.js'
+import { commonSecurityHeaders } from '../shared/security.js'
+import { externalLoginStartPath, linuxDoBookmarkParam, linuxDoCallbackPath, linuxDoProvider, linuxDoResultParam, type LinuxDoLoginResult, type LinuxDoSettings } from '../shared/linuxdo-login.js'
+import { createLinuxDoClient, type LinuxDoConfig, type LinuxDoIdentity } from './linuxdo.js'
 
 export interface AppConfig {
   adminUsername: string
@@ -22,6 +25,7 @@ export interface AppConfig {
   sessionSecret: string
   secureCookies?: boolean
   publicOrigin?: string
+  linuxDo?: LinuxDoConfig
   /** Each runtime supplies a trusted client address; request headers are not trusted by default. */
   clientIp?: (context: Context) => string
   /** Runtime-specific public-network transport and a bounded icon cache. */
@@ -79,6 +83,7 @@ export interface UserGroupSummary {
   permissions: PermissionKey[]
   isSystem: boolean
   isDefault: boolean
+  level?: UserLevel
 }
 interface UserGroup extends UserGroupSummary { memberCount: number }
 interface StoredUser extends Pick<User, 'id' | 'username' | 'role'> {
@@ -95,10 +100,16 @@ interface PasswordState { passwordHash: string; sessionVersion: number }
 export interface SiteSettings {
   siteMode: 'public' | 'private'
   cacheSiteIcons: boolean
+  registrationDisabled: boolean
 }
-type AppEnv = { Variables: { user: User | null; settings: SiteSettings; visitorId: string; clientIp: string; accountRevision: number } }
+type SessionFingerprint = { fingerprint: string; expiresAt: number }
+type AppEnv = { Variables: { user: User | null; settings: SiteSettings; linuxDoSettings: LinuxDoSettings; visitorId: string; clientIp: string; accountRevision: number; authSession?: SessionFingerprint } }
 const userFields = 'id, username, role, password_hash AS passwordHash, session_version AS sessionVersion, disabled_at AS disabledAt'
 const groupPermissionKeys = new Set<string>(permissionKeys)
+function levelOfGroup(id: string): UserLevel | undefined {
+  const level = /^group-level-([0-4])$/.exec(id)?.[1]
+  return level === undefined ? undefined : Number(level) as UserLevel
+}
 function parsePermissions(value: string): PermissionKey[] {
   try {
     const parsed: unknown = JSON.parse(value || '[]')
@@ -112,12 +123,22 @@ const submissionFields = 'id, title, url, description, category_id AS categoryId
 const categoryFields = 'id, name, icon, color, sort_order AS sortOrder'
 const COOKIE_NAME = 'bookmark_s_session'
 const VISITOR_COOKIE_NAME = 'bookmark_s_visitor'
+const LINUXDO_STATE_SECONDS = 10 * 60
+const siteSettingKeys = { siteMode: 'site_mode', cacheSiteIcons: 'cache_site_icons', registrationDisabled: 'registration_disabled' } as const
+const linuxDoSettingKeys = { loginEnabled: 'linuxdo_login_enabled', signupEnabled: 'linuxdo_signup_enabled' } as const
+const linuxDoLoginAllowed = `NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.loginEnabled}' AND value = '0')`
+const linuxDoSignupAllowed = `${linuxDoLoginAllowed}
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.signupEnabled}' AND value = '0')
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${siteSettingKeys.registrationDisabled}' AND value = '1')
+  AND (SELECT value FROM settings WHERE key = '${siteSettingKeys.siteMode}') = 'public'`
+const guestRoutes = new Set(['/api/bootstrap', '/api/health', '/api/auth/login', '/api/auth/logout', externalLoginStartPath, linuxDoCallbackPath])
 const VISITOR_SECONDS = 60 * 60 * 24 * 180
 const SESSION_SECONDS = 60 * 60 * 24 * 7
 const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 const decode = (value: string) => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), character => character.charCodeAt(0))
 const asBookmark = (bookmark: Bookmark) => ({ ...bookmark, pinned: Boolean(bookmark.pinned) })
 const usernameKey = (value: string) => value.normalize('NFKC').toLowerCase()
+const validUsername = (value: string) => value.length <= 40 && /^[\p{L}\p{N}_.-]+$/u.test(value)
 
 function stringField(value: unknown, label: string, max: number, required = true): string {
   if (typeof value !== 'string') {
@@ -141,9 +162,9 @@ function roleField(value: unknown): User['role'] {
 }
 
 function groupIdsField(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.length || value.length > 100
+  if (!Array.isArray(value) || value.length > 100
     || value.some(id => typeof id !== 'string' || !id.trim() || id.length > 100)) {
-    throw new ApiError('请至少选择一个有效的用户组')
+    throw new ApiError('用户组列表格式不正确')
   }
   return [...new Set(value.map(id => id.trim()))]
 }
@@ -209,7 +230,7 @@ function bookmarkIconUrl(value: unknown): string | null {
 }
 
 async function readBody(c: Context): Promise<Record<string, unknown>> {
-  if (!c.req.header('content-type')?.toLowerCase().includes('application/json')) throw new ApiError('请使用 JSON 格式提交数据')
+  if (c.req.header('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') throw new ApiError('请使用 JSON 格式提交数据')
   try {
     const value: unknown = await c.req.json()
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error()
@@ -229,15 +250,56 @@ export function createApp(db: Database, config: AppConfig) {
   }
   const encoder = new TextEncoder()
   const signingKey = crypto.subtle.importKey('raw', encoder.encode(config.sessionSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+  const linuxDo = createLinuxDoClient(config.linuxDo, publicOrigin)
+  const linuxDoCookieName = linuxDo?.secure ? '__Host-bookmark_s_linuxdo' : 'bookmark_s_linuxdo'
   const rateLimiter = new RateLimiter()
   const owner: User = { id: 'owner', username: config.adminUsername, role: 'admin', canAddBookmarks: true, canPinBookmarks: true, canPinCategoryBookmarks: true, canPinAllBookmarks: true, isOwner: true }
 
-  async function getSettings(): Promise<SiteSettings> {
-    const rows = await db.all<{ key: string; value: string }>("SELECT key,value FROM settings WHERE key IN ('site_mode','cache_site_icons')")
+  async function setSession(c: Context, user: Pick<User, 'id' | 'username'>, version: number | undefined, secure: boolean) {
+    const payload = encode(encoder.encode(JSON.stringify({ id: user.id, username: user.username, version, nonce: crypto.randomUUID(), expires: Date.now() + SESSION_SECONDS * 1000 })))
+    const signature = encode(new Uint8Array(await crypto.subtle.sign('HMAC', await signingKey, encoder.encode(payload))))
+    setCookie(c, COOKIE_NAME, `${payload}.${signature}`, { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: SESSION_SECONDS })
+  }
+
+  async function linuxDoFingerprint(state: string, browserKey: string) {
+    return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(`${state}:${browserKey}`))))
+  }
+
+  async function linuxDoAccount(identity: LinuxDoIdentity): Promise<StoredUser | 'denied' | 'unavailable' | 'signup-closed' | 'name-conflict'> {
+    const now = new Date().toISOString()
+    const findActiveAccount = () => db.get<StoredUser>(`UPDATE users SET last_login_at = MAX(COALESCE(last_login_at,''),?)
+      WHERE linuxdo_id = ? AND disabled_at IS NULL AND ${linuxDoLoginAllowed} RETURNING ${userFields}`, [now, identity.id])
+    const existing = await findActiveAccount()
+    if (existing) return existing
+    const id = crypto.randomUUID()
+    const key = validUsername(identity.username) ? usernameKey(identity.username) : ''
+    const validName = validUsername(key)
+    if (validName && key !== usernameKey(config.adminUsername)) await db.run(
+      `INSERT INTO users (id,username,username_key,password_hash,linuxdo_id,last_login_at)
+        SELECT ?,?,?,'',?,? WHERE ${linuxDoSignupAllowed}
+        ON CONFLICT DO NOTHING`, [id, identity.username, key, identity.id, now],
+    )
+    const account = await findActiveAccount()
+    if (account) return account
+    const { site, auth } = await getSettings()
+    if (!auth.loginEnabled) return 'unavailable'
+    if (await db.get('SELECT 1 FROM users WHERE linuxdo_id = ?', [identity.id])) return 'denied'
+    if (site.registrationDisabled || site.siteMode === 'private' || !auth.signupEnabled) return 'signup-closed'
+    return validName ? 'name-conflict' : 'unavailable'
+  }
+
+  async function getSettings(): Promise<{ site: SiteSettings; auth: LinuxDoSettings }> {
+    const rows = await db.all<{ key: string; value: string }>('SELECT key,value FROM settings WHERE key IN (?,?,?,?,?)', [
+      ...Object.values(siteSettingKeys), ...Object.values(linuxDoSettingKeys),
+    ])
     const values = new Map(rows.map(row => [row.key, row.value]))
     return {
-      siteMode: values.get('site_mode') === 'private' ? 'private' : 'public',
-      cacheSiteIcons: values.get('cache_site_icons') !== '0',
+      site: {
+        siteMode: values.get(siteSettingKeys.siteMode) === 'private' ? 'private' : 'public',
+        cacheSiteIcons: values.get(siteSettingKeys.cacheSiteIcons) !== '0',
+        registrationDisabled: values.get(siteSettingKeys.registrationDisabled) === '1',
+      },
+      auth: { configured: !!linuxDo, loginEnabled: values.get(linuxDoSettingKeys.loginEnabled) !== '0', signupEnabled: values.get(linuxDoSettingKeys.signupEnabled) !== '0' },
     }
   }
 
@@ -260,32 +322,31 @@ export function createApp(db: Database, config: AppConfig) {
 
   async function groupsForUser(userId: string): Promise<UserGroupSummary[]> {
     const rows = await db.all<{ id: string; name: string; description: string; permissions: string; isSystem: number; isDefault: number }>(
-      `SELECT user_groups.id,user_groups.name,user_groups.description,user_groups.permissions,
-        user_groups.is_system AS isSystem,user_groups.is_default AS isDefault
-       FROM user_groups JOIN user_group_members ON user_group_members.group_id = user_groups.id
-       WHERE user_group_members.user_id = ? ORDER BY user_groups.is_system DESC,user_groups.name,user_groups.id`, [userId])
+      `SELECT g.id,g.name,g.description,g.permissions,g.is_system AS isSystem,g.is_default AS isDefault
+       FROM effective_user_group_members member JOIN user_groups g ON g.id = member.group_id
+       WHERE member.user_id = ? ORDER BY g.is_system DESC,g.name,g.id`, [userId])
     return rows.map(group => ({ id: group.id, name: group.name, description: group.description,
-      permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault) }))
+      permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault), level: levelOfGroup(group.id) }))
   }
 
   async function listGroups(): Promise<UserGroup[]> {
     const rows = await db.all<{ id: string; name: string; description: string; permissions: string; isSystem: number; isDefault: number; memberCount: number }>(
       `SELECT user_groups.id,user_groups.name,user_groups.description,user_groups.permissions,
-        user_groups.is_system AS isSystem,user_groups.is_default AS isDefault,COUNT(user_group_members.user_id) AS memberCount
-       FROM user_groups LEFT JOIN user_group_members ON user_group_members.group_id = user_groups.id
+        user_groups.is_system AS isSystem,user_groups.is_default AS isDefault,COUNT(member.user_id) AS memberCount
+       FROM user_groups LEFT JOIN effective_user_group_members member ON member.group_id = user_groups.id
        GROUP BY user_groups.id ORDER BY user_groups.is_system DESC,user_groups.name,user_groups.id`)
     return rows.map(group => ({ id: group.id, name: group.name, description: group.description,
-      permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault), memberCount: group.memberCount + (group.id === 'group-admin' ? 1 : 0) }))
+      permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault),
+      level: levelOfGroup(group.id), memberCount: group.memberCount + (group.id === 'group-admin' ? 1 : 0) }))
   }
 
   async function defaultGroupIds() {
     const groups = await db.all<{ id: string }>('SELECT id FROM user_groups WHERE is_default = 1 ORDER BY name,id')
-    if (!groups.length) throw new ApiError('请先设置至少一个默认用户组', 409)
     return groups.map(group => group.id)
   }
 
   async function buildUser(user: Pick<User, 'id' | 'username'>): Promise<User> {
-    const groups = user.id === owner.id ? [] : await groupsForUser(user.id)
+    const groups = await groupsForUser(user.id)
     const permissions = new Set<PermissionKey>()
     if (user.id === owner.id) allPermissions.forEach(permission => permissions.add(permission))
     for (const group of groups) group.permissions.forEach(permission => permissions.add(permission))
@@ -316,23 +377,36 @@ export function createApp(db: Database, config: AppConfig) {
   function publicAccount(user: User, viewer: User): User {
     if (hasPermission(viewer, unlimitedQuotaPermission)) return user
     return { ...user, permissions: user.permissions?.filter(permission => permission !== unlimitedQuotaPermission),
-      groups: user.groups?.map(group => publicGroup(group, viewer)) }
+      groups: user.groups?.filter(group => group.level !== 4).map(group => publicGroup(group, viewer)) }
   }
 
-  function canAssignGroup(actor: User, group: Pick<UserGroup, 'id' | 'permissions'>) {
+  function canManageGroup(actor: User, group: UserGroupSummary) {
     return actor.isOwner || (group.id !== 'group-admin' && group.permissions.every(permission => hasPermission(actor, permission)))
+  }
+
+  function canAssignGroup(actor: User, group: UserGroupSummary) {
+    return group.level === undefined && canManageGroup(actor, group)
   }
 
   function canManageAccount(actor: User, target: User) {
     return !target.isOwner && target.id !== actor.id
-      && (actor.isOwner || (target.role !== 'admin' && (target.groups ?? []).every(group => canAssignGroup(actor, group))))
+      && (actor.isOwner || (target.role !== 'admin' && (target.groups ?? []).every(group => canManageGroup(actor, group))))
   }
 
-  async function assertAssignableGroups(actor: User, ids: string[]) {
-    const groups = (await listGroups()).filter(group => ids.includes(group.id))
+  function canGrantLevel(actor: User, groups: UserGroup[], level: EarnedLevel) {
+    const group = groups.find(group => group.level === level)
+    return actor.isOwner || (!!group && canManageGroup(actor, group))
+  }
+
+  async function assertAssignableGroups(actor: User, ids: string[], level: EarnedLevel) {
+    const available = await listGroups()
+    const groups = available.filter(group => ids.includes(group.id))
     if (groups.length !== ids.length) throw new ApiError('选择的用户组不存在', 404)
     if (groups.some(group => !canAssignGroup(actor, group))) {
       throw new ApiError('你没有分配所选用户组的权限', 403)
+    }
+    if (!groups.some(group => group.permissions.includes(unlimitedQuotaPermission)) && !canGrantLevel(actor, available, level)) {
+      throw new ApiError('你没有分配该等级组权限的权限', 403)
     }
   }
 
@@ -388,27 +462,36 @@ export function createApp(db: Database, config: AppConfig) {
     return { id, cookie: `${payload}.${signature}` }
   }
 
-  async function getUser(c: Context) {
+  async function getUser(c: Context<AppEnv>) {
     const token = getCookie(c, COOKIE_NAME)
     if (!token || token.length > 2048) return null
+    const parts = token.split('.')
+    if (parts.length !== 2) return null
+    const [payload, signature] = parts
+    let session: { id?: string; username?: string; version?: number; expires: number }
     try {
-      const parts = token.split('.')
-      if (parts.length !== 2) return null
-      const [payload, signature] = parts
       const valid = await crypto.subtle.verify('HMAC', await signingKey, decode(signature), encoder.encode(payload))
       if (!valid) return null
-      const session = JSON.parse(new TextDecoder().decode(decode(payload)))
-      if (!Number.isFinite(session.expires) || session.expires <= Date.now()) return null
-      // Keep existing environment-admin sessions valid through this upgrade.
-      if ((session.id === 'owner' || session.id === undefined) && session.username === config.adminUsername) {
-        const stored = await ownerPassword()
-        return !stored || session.version === stored.sessionVersion ? owner : null
-      }
-      if (typeof session.id !== 'string' || !Number.isInteger(session.version)) return null
-      const user = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [session.id])
-      if (!user || user.disabledAt || user.sessionVersion !== session.version) return null
-      return await buildUser(user)
+      session = JSON.parse(new TextDecoder().decode(decode(payload)))
+      if (!session || !Number.isSafeInteger(session.expires) || session.expires <= Date.now()) return null
     } catch { return null }
+    // Fingerprint the authenticated payload, independent of the cookie's encoding.
+    const fingerprint = encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(payload))))
+    if (await db.get('SELECT 1 FROM revoked_sessions WHERE fingerprint = ?', [fingerprint])) return null
+    const authSession = { fingerprint, expiresAt: session.expires }
+    // Keep existing environment-admin sessions valid through this upgrade.
+    if ((session.id === 'owner' || session.id === undefined) && session.username === config.adminUsername) {
+      const stored = await ownerPassword()
+      if (stored && session.version !== stored.sessionVersion) return null
+      c.set('authSession', authSession)
+      return owner
+    }
+    if (typeof session.id !== 'string' || !Number.isInteger(session.version)) return null
+    const user = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [session.id])
+    if (!user || user.disabledAt || user.sessionVersion !== session.version) return null
+    const activeUser = await buildUser(user)
+    c.set('authSession', authSession)
+    return activeUser
   }
 
   function requirePermission(permission: PermissionKey) {
@@ -552,18 +635,22 @@ export function createApp(db: Database, config: AppConfig) {
     return { blockedTagIds, tags }
   }
 
-  app.use('/api/*', bodyLimit({ maxSize: 16 * 1024, onError: c => c.json({ error: '提交内容过大，请缩短后重试' }, 413, { 'Cache-Control': 'no-store' }) }))
   app.use('/api/*', async (c, next) => {
     c.header('Cache-Control', 'no-store')
-    c.header('X-Content-Type-Options', 'nosniff')
+    for (const [name, value] of Object.entries(commonSecurityHeaders)) c.header(name, value)
+    await next()
+  })
+  app.use('/api/*', bodyLimit({ maxSize: 16 * 1024, onError: c => c.json({ error: '提交内容过大，请缩短后重试' }, 413) }))
+  app.use('/api/*', async (c, next) => {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
       const origin = c.req.header('origin')
       const expectedOrigin = publicOrigin ?? new URL(c.req.url).origin
       // Check browser writes, while allowing non-browser clients without cookies/origin.
       if (origin && origin !== expectedOrigin) throw new ApiError('请求来源不受信任，请刷新页面后重试', 403)
-      if (c.req.header('sec-fetch-site') === 'cross-site') throw new ApiError('不允许跨站提交', 403)
+      const fetchSite = c.req.header('sec-fetch-site')
+      if (fetchSite === 'cross-site' || (fetchSite === 'same-site' && !origin)) throw new ApiError('不允许跨站提交', 403)
     }
-    const settings = await getSettings()
+    const { site: settings, auth } = await getSettings()
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && /^\/api\/(users|user-groups)(\/|$)/.test(c.req.path)) {
       const revision = await db.get<{ revision: number }>('SELECT COALESCE(MAX(rowid),0) AS revision FROM account_admin_events')
       c.set('accountRevision', revision?.revision ?? 0)
@@ -571,9 +658,9 @@ export function createApp(db: Database, config: AppConfig) {
     const user = await getUser(c)
     c.set('user', user)
     c.set('settings', settings)
+    c.set('linuxDoSettings', auth)
     c.set('clientIp', config.clientIp?.(c) || 'local')
-    // Only login, logout, health and an empty bootstrap remain public in private mode.
-    if (!user && settings.siteMode === 'private' && !['/api/bootstrap', '/api/health', '/api/auth/login', '/api/auth/logout'].includes(c.req.path)) {
+    if (!user && settings.siteMode === 'private' && !guestRoutes.has(c.req.path)) {
       throw new ApiError('这是私人书签站，请先登录后查看', 401)
     }
     if (c.req.path === '/api/health') return next()
@@ -591,11 +678,13 @@ export function createApp(db: Database, config: AppConfig) {
   app.get('/api/bootstrap', async c => {
     const user = c.get('user')
     const settings = c.get('settings')
+    const auth = c.get('linuxDoSettings')
+    const loginProviders = auth.configured && auth.loginEnabled ? [linuxDoProvider] : undefined
     if (settings.siteMode === 'private' && !user) return c.json({
-      ...settings, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
+      ...settings, canViewContent: false, user: null, loginProviders, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
       stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
     })
-    const [categories, records, blockedTagIds, favorites, rankings, levelProgress] = await Promise.all([
+    const [categories, records, blockedTagIds, favorites, rankings, levelProgress, recentVisits] = await Promise.all([
       db.all<Category>(`SELECT ${categoryFields} FROM categories ORDER BY sort_order, name`),
       db.all<Bookmark>(`SELECT ${bookmarkFields} FROM bookmarks`),
       user ? blockedTags(user.id) : Promise.resolve([] as string[]),
@@ -617,10 +706,16 @@ export function createApp(db: Database, config: AppConfig) {
           FROM bookmark_votes GROUP BY bookmark_id
         ) AS votes ON votes.bookmark_id = bookmarks.id`, [user?.id ?? null]),
       user ? accountLevelProgress(user) : undefined,
+      db.all<{ bookmarkId: string; visits: number }>(`SELECT bookmark_id AS bookmarkId, SUM(visits) AS visits
+        FROM bookmark_recent_visits WHERE visited_at > unixepoch() - 86400 AND visited_at <= unixepoch()
+        GROUP BY bookmark_id ORDER BY visits DESC, bookmark_id`),
     ])
     const blocked = new Set(blockedTagIds)
     const bookmarks = (await withTags(records, 'bookmark')).filter(bookmark => !bookmark.tags.some(tag => blocked.has(tag.id))).map(asBookmark)
     const visibleIds = new Set(bookmarks.map(bookmark => bookmark.id))
+    const visibleVisits = recentVisits.filter(({ bookmarkId }) => visibleIds.has(bookmarkId))
+    const mostVisits = visibleVisits[0]?.visits
+    const spotlightBookmarkIds = visibleVisits.filter(({ visits }) => visits === mostVisits).map(({ bookmarkId }) => bookmarkId)
     const bookmarkRankings = Object.fromEntries(rankings.filter(({ id }) => visibleIds.has(id)).map(({ id, ...ranking }) => [id, ranking]))
     bookmarks.sort((a, b) => Number(b.pinned) - Number(a.pinned) || compareBookmarkPopularity(a, b, bookmarkRankings) || a.id.localeCompare(b.id))
     const tags = await listTags(!!user && hasPermission(user, 'manage_tags') && !blocked.size, blocked.size ? bookmarks.map(bookmark => bookmark.id) : undefined)
@@ -628,9 +723,12 @@ export function createApp(db: Database, config: AppConfig) {
       categories,
       bookmarks,
       bookmarkRankings,
+      spotlightBookmarkIds,
       favoriteBookmarkIds: favorites.filter(favorite => visibleIds.has(favorite.bookmarkId)).map(favorite => favorite.bookmarkId),
       tags,
       user,
+      loginProviders,
+      linuxDoSettings: user && hasPermission(user, 'manage_settings') ? auth : undefined,
       levelProgress,
       ...settings,
       canViewContent: true,
@@ -702,16 +800,76 @@ export function createApp(db: Database, config: AppConfig) {
     }
     // Successes do not exhaust the browser/account failure budgets.
     release()
-    const payload = encode(encoder.encode(JSON.stringify({ id: user.id, username: user.username, version, expires: Date.now() + SESSION_SECONDS * 1000 })))
-    const signature = encode(new Uint8Array(await crypto.subtle.sign('HMAC', await signingKey, encoder.encode(payload))))
-    setCookie(c, COOKIE_NAME, `${payload}.${signature}`, {
-      httpOnly: true, secure: config.secureCookies ?? new URL(c.req.url).protocol === 'https:',
-      sameSite: 'Lax', path: '/', maxAge: SESSION_SECONDS,
-    })
+    await setSession(c, user, version, config.secureCookies ?? new URL(c.req.url).protocol === 'https:')
     return c.json({ user })
   })
 
-  app.post('/api/auth/logout', c => {
+  app.get(externalLoginStartPath, async c => {
+    if (!linuxDo || !c.get('linuxDoSettings').loginEnabled || c.req.query('provider') !== linuxDoProvider.id) throw new ApiError('此登录方式未启用', 404)
+    if (c.get('user')) return c.redirect('/')
+    const fetchSite = c.req.header('sec-fetch-site')
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site') throw new ApiError('请从本站登录窗口发起授权', 403)
+    rateLimit(c, 'linuxdo:start:ip', 60, 10 * 60)
+    const state = encode(crypto.getRandomValues(new Uint8Array(32)))
+    const browserKey = encode(crypto.getRandomValues(new Uint8Array(32)))
+    const fingerprint = await linuxDoFingerprint(state, browserKey)
+    const bookmark = c.req.query('bookmark')
+    const bookmarkId = bookmark && /^[\w-]{1,128}$/.test(bookmark) ? bookmark : null
+    const now = Date.now()
+    await db.batch([
+      { sql: 'DELETE FROM linuxdo_login_states WHERE expires_at <= ?', params: [now] },
+      { sql: 'INSERT INTO linuxdo_login_states (fingerprint,expires_at,bookmark_id) VALUES (?,?,?)', params: [fingerprint, now + LINUXDO_STATE_SECONDS * 1000, bookmarkId] },
+    ])
+    setCookie(c, linuxDoCookieName, browserKey, {
+      httpOnly: true, secure: linuxDo.secure, sameSite: 'Lax', path: '/', maxAge: LINUXDO_STATE_SECONDS,
+    })
+    return c.redirect(linuxDo.authorize(state))
+  })
+
+  app.get(linuxDoCallbackPath, async c => {
+    let bookmarkId: string | null = null
+    function finish(result: LinuxDoLoginResult) {
+      const params = new URLSearchParams({ [linuxDoResultParam]: result })
+      if (bookmarkId) params.set(linuxDoBookmarkParam, bookmarkId)
+      return c.redirect(`/?${params}`, 303)
+    }
+    if (!linuxDo) return finish('unavailable')
+    const states = c.req.queries('state')
+    const state = states?.length === 1 ? states[0] : ''
+    const browserKey = getCookie(c, linuxDoCookieName) ?? ''
+    const stateFormat = /^[A-Za-z0-9_-]{43}$/
+    if (!stateFormat.test(state) || !stateFormat.test(browserKey)) return finish('expired')
+    const pending = await db.get<{ bookmarkId: string | null }>(`DELETE FROM linuxdo_login_states
+      WHERE fingerprint = ? AND expires_at > ? RETURNING bookmark_id AS bookmarkId`, [await linuxDoFingerprint(state, browserKey), Date.now()])
+    if (!pending) return finish('expired')
+    bookmarkId = pending.bookmarkId
+    deleteCookie(c, linuxDoCookieName, { secure: linuxDo.secure, sameSite: 'Lax', path: '/' })
+    if (c.get('user')) return finish('success')
+    if (!c.get('linuxDoSettings').loginEnabled) return finish('unavailable')
+    const providerError = c.req.query('error')
+    if (providerError) return finish(providerError === 'access_denied' ? 'cancelled' : 'unavailable')
+    const codes = c.req.queries('code')
+    const code = codes?.length === 1 ? codes[0] : ''
+    if (!code || code.length > 2048) return finish('expired')
+    let identity: LinuxDoIdentity
+    try {
+      identity = await linuxDo.identity(code)
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      return finish(error.status === 403 ? 'denied' : 'unavailable')
+    }
+    const account = await linuxDoAccount(identity)
+    if (typeof account === 'string') return finish(account)
+    await setSession(c, account, account.sessionVersion, linuxDo.secure)
+    return finish('success')
+  })
+
+  app.post('/api/auth/logout', async c => {
+    const session = c.get('authSession')
+    if (session) await db.batch([
+      { sql: 'DELETE FROM revoked_sessions WHERE expires_at <= ?', params: [Date.now()] },
+      { sql: 'INSERT INTO revoked_sessions (fingerprint,expires_at) VALUES (?,?) ON CONFLICT(fingerprint) DO NOTHING', params: [session.fingerprint, session.expiresAt] },
+    ])
     deleteCookie(c, COOKIE_NAME, { path: '/', secure: config.secureCookies ?? new URL(c.req.url).protocol === 'https:', sameSite: 'Lax' })
     return c.json({ ok: true })
   })
@@ -797,17 +955,17 @@ export function createApp(db: Database, config: AppConfig) {
     if (!config.webdav) throw new ApiError('WebDAV 备份服务尚未启用，请更新并重启服务。', 503)
     return config.webdav
   }
-  app.get('/api/settings/webdav', requirePermission('manage_settings'), async c => c.json(await webdavService().getSettings()))
-  app.put('/api/settings/webdav', requirePermission('manage_settings'), async c => {
+  app.get('/api/settings/webdav', requirePermission('manage_backups'), async c => c.json(await webdavService().getSettings()))
+  app.put('/api/settings/webdav', requirePermission('manage_backups'), async c => {
     rateLimit(c, 'webdav:save', 30, 60)
     return c.json(await webdavService().saveSettings(await readBody(c)))
   })
-  app.post('/api/settings/webdav/test', requirePermission('manage_settings'), async c => {
+  app.post('/api/settings/webdav/test', requirePermission('manage_backups'), async c => {
     rateLimit(c, 'webdav:test', 5, 60)
     await webdavService().testConnection(await readBody(c))
     return c.json({ ok: true })
   })
-  app.post('/api/settings/webdav/backup', requirePermission('manage_settings'), async c => {
+  app.post('/api/settings/webdav/backup', requirePermission('manage_backups'), async c => {
     rateLimit(c, 'webdav:backup', 3, 60)
     return c.json(await webdavService().backup())
   })
@@ -816,39 +974,54 @@ export function createApp(db: Database, config: AppConfig) {
     if (!config.s3) throw new ApiError('S3 备份服务尚未启用，请更新并重启服务。', 503)
     return config.s3
   }
-  app.get('/api/settings/s3', requirePermission('manage_settings'), async c => c.json(await s3Service().getSettings()))
-  app.put('/api/settings/s3', requirePermission('manage_settings'), async c => {
+  app.get('/api/settings/s3', requirePermission('manage_backups'), async c => c.json(await s3Service().getSettings()))
+  app.put('/api/settings/s3', requirePermission('manage_backups'), async c => {
     rateLimit(c, 's3:save', 30, 60)
     return c.json(await s3Service().saveSettings(await readBody(c)))
   })
-  app.post('/api/settings/s3/test', requirePermission('manage_settings'), async c => {
+  app.post('/api/settings/s3/test', requirePermission('manage_backups'), async c => {
     rateLimit(c, 's3:test', 5, 60)
     await s3Service().testConnection(await readBody(c))
     return c.json({ ok: true })
   })
-  app.post('/api/settings/s3/backup', requirePermission('manage_settings'), async c => {
+  app.post('/api/settings/s3/backup', requirePermission('manage_backups'), async c => {
     rateLimit(c, 's3:backup', 3, 60)
     return c.json(await s3Service().backup())
   })
 
   app.patch('/api/settings', requirePermission('manage_settings'), async c => {
     const body = await readBody(c)
-    const keys = { siteMode: 'site_mode', cacheSiteIcons: 'cache_site_icons' } as const
     const provided = Object.keys(body)
-    if (!provided.length || provided.some(key => !Object.hasOwn(keys, key))) throw new ApiError('没有可更新的配置字段')
+    if (!provided.length || provided.some(key => !Object.hasOwn(siteSettingKeys, key))) throw new ApiError('没有可更新的配置字段')
     if ('siteMode' in body && !['public', 'private'].includes(body.siteMode as string)) throw new ApiError('请选择公开或私人模式')
     if ('cacheSiteIcons' in body && typeof body.cacheSiteIcons !== 'boolean') throw new ApiError('图标缓存开关格式不正确')
+    if ('registrationDisabled' in body && typeof body.registrationDisabled !== 'boolean') throw new ApiError('注册开关格式不正确')
     await db.batch(provided.map(key => ({
       sql: 'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      params: [keys[key as keyof typeof keys], typeof body[key] === 'boolean' ? body[key] ? '1' : '0' : body[key]],
+      params: [siteSettingKeys[key as keyof typeof siteSettingKeys], typeof body[key] === 'boolean' ? body[key] ? '1' : '0' : body[key]],
     })))
-    return c.json(await getSettings())
+    return c.json((await getSettings()).site)
+  })
+
+  app.get('/api/settings/auth', requirePermission('manage_settings'), c => c.json(c.get('linuxDoSettings')))
+  app.patch('/api/settings/auth', requirePermission('manage_settings'), async c => {
+    const body = await readBody(c)
+    const provided = Object.keys(body)
+    if (!provided.length || provided.some(key => !Object.hasOwn(linuxDoSettingKeys, key) || typeof body[key] !== 'boolean')) {
+      throw new ApiError('登录与注册开关格式不正确')
+    }
+    await db.batch(provided.map(key => ({
+      sql: 'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      params: [linuxDoSettingKeys[key as keyof typeof linuxDoSettingKeys], body[key] ? '1' : '0'],
+    })))
+    return c.json((await getSettings()).auth)
   })
 
   app.get('/api/users/directory', requirePermission('manage_users'), async c => {
     const actor = c.get('user')!
     const query = usernameKey(stringField(c.req.query('q'), '搜索关键词', 100, false))
     const group = stringField(c.req.query('group'), '用户组', 100, false)
+    if (levelOfGroup(group) === 4 && !hasPermission(actor, unlimitedQuotaPermission)) throw new ApiError('这个用户组不存在', 404)
     const status = c.req.query('status') ?? ''
     const sort = c.req.query('sort') ?? 'name'
     const requestedPage = Number(c.req.query('page') ?? 1)
@@ -861,7 +1034,7 @@ export function createApp(db: Database, config: AppConfig) {
     )`
     const where = `WHERE instr(username_key,?) > 0
       AND (? = '' OR (id = 'owner' AND ? = 'group-admin') OR EXISTS (
-        SELECT 1 FROM user_group_members WHERE user_id = directory.id AND group_id = ?
+        SELECT 1 FROM effective_user_group_members WHERE user_id = directory.id AND group_id = ?
       )) AND (? = '' OR ((disabledAt IS NULL) = (? = 'active')))`
     const params = [owner.username, usernameKey(owner.username), query, group, group, group, status, status]
     const pageSize = 20
@@ -880,7 +1053,9 @@ export function createApp(db: Database, config: AppConfig) {
       const user = await buildUser(row)
       return { ...publicAccount(user, actor), createdAt: row.createdAt, lastLoginAt: row.lastLoginAt, disabledAt: row.disabledAt, manageable: canManageAccount(actor, user) }
     }))
-    return c.json({ users, groups: groups.map(group => ({ ...publicGroup(group, actor), assignable: canAssignGroup(actor, group) })), summary, total, page, pageSize })
+    const canCreate = canGrantLevel(actor, groups, 0) || groups.some(group => canAssignGroup(actor, group) && group.permissions.includes(unlimitedQuotaPermission))
+    return c.json({ users, groups: groups.filter(group => group.level !== 4 || hasPermission(actor, unlimitedQuotaPermission))
+      .map(group => ({ ...publicGroup(group, actor), assignable: canAssignGroup(actor, group) })), canCreate, summary, total, page, pageSize })
   })
 
   app.get('/api/users/activity', requireUser, async c => {
@@ -912,7 +1087,7 @@ export function createApp(db: Database, config: AppConfig) {
     const body = await readBody(c)
     if (Object.keys(body).some(key => !['username', 'password', 'groupIds', 'role'].includes(key))) throw new ApiError('用户字段格式不正确')
     const username = stringField(body.username, '用户名', 40).normalize('NFKC')
-    if (username.length > 40 || !/^[\p{L}\p{N}_.-]+$/u.test(username)) throw new ApiError('用户名仅支持字母、数字、中文、下划线、点和短横线，最多 40 个字符')
+    if (!validUsername(username)) throw new ApiError('用户名仅支持字母、数字、中文、下划线、点和短横线，最多 40 个字符')
     const key = usernameKey(username)
     if (key === usernameKey(config.adminUsername) || await db.get('SELECT id FROM users WHERE username_key = ?', [key])) {
       throw new ApiError('这个用户名已经存在', 409)
@@ -923,7 +1098,7 @@ export function createApp(db: Database, config: AppConfig) {
     const groupIds = body.groupIds === undefined
       ? body.role === 'admin' ? ['group-admin'] : await defaultGroupIds()
       : groupIdsField(body.groupIds)
-    await assertAssignableGroups(c.get('user')!, groupIds)
+    await assertAssignableGroups(c.get('user')!, groupIds, 0)
     const id = crypto.randomUUID()
     const passwordHash = await hashPassword(password)
     await saveAccountChanges(c, [
@@ -955,7 +1130,10 @@ export function createApp(db: Database, config: AppConfig) {
     const groupIds = body.groupIds === undefined
       ? body.role === undefined ? undefined : body.role === 'admin' ? ['group-admin'] : await defaultGroupIds()
       : groupIdsField(body.groupIds)
-    if (groupIds) await assertAssignableGroups(actor, groupIds)
+    if (groupIds) {
+      const earned = actor.isOwner ? undefined : await db.get<{ level: EarnedLevel }>('SELECT level FROM user_levels WHERE user_id = ?', [id])
+      await assertAssignableGroups(actor, groupIds, earned?.level ?? 0)
+    }
     const events: Statement[] = []
     if ('password' in body) {
       updates.push('password_hash = ?')
@@ -999,8 +1177,8 @@ export function createApp(db: Database, config: AppConfig) {
 
   app.get('/api/user-groups', requirePermission('manage_groups'), async c => {
     const actor = c.get('user')!
-    return c.json({ groups: (await listGroups()).map(group => ({
-      ...publicGroup(group, actor), manageable: canAssignGroup(actor, group),
+    return c.json({ groups: (await listGroups()).filter(group => group.level !== 4 || hasPermission(actor, unlimitedQuotaPermission)).map(group => ({
+      ...publicGroup(group, actor), manageable: canManageGroup(actor, group),
     })) })
   })
 
@@ -1032,8 +1210,9 @@ export function createApp(db: Database, config: AppConfig) {
     if (!existing) throw new ApiError('这个用户组不存在', 404)
     const body = await readBody(c)
     if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault'].includes(key))) throw new ApiError('没有可更新的用户组字段')
-    if (existing.isSystem && (id !== 'group-user' || Object.keys(body).some(key => key !== 'permissions'))) throw new ApiError('系统用户组仅可调整普通用户组的权限', 403)
-    if (!canAssignGroup(c.get('user')!, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
+    const levelGroup = existing.level !== undefined && existing.level < 4
+    if (existing.isSystem && (!levelGroup || Object.keys(body).some(key => key !== 'permissions'))) throw new ApiError('此系统用户组配置不可修改', 403)
+    if (!canManageGroup(c.get('user')!, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
     const fields: string[] = []
     const values: unknown[] = []
     const name = 'name' in body ? stringField(body.name, '用户组名称', 40) : existing.name
@@ -1041,16 +1220,13 @@ export function createApp(db: Database, config: AppConfig) {
     if ('description' in body) { fields.push('description = ?'); values.push(stringField(body.description, '用户组说明', 160, false)) }
     if ('permissions' in body) {
       const permissions = permissionsField(body.permissions)
+      if (levelGroup && permissions.includes(unlimitedQuotaPermission)) throw new ApiError('0–3 级用户组使用对应等级的额度', 400)
       if (!permissions.every(permission => hasPermission(c.get('user')!, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
       fields.push('permissions = ?')
       values.push(JSON.stringify(permissions))
     }
     if ('isDefault' in body) {
       if (typeof body.isDefault !== 'boolean') throw new ApiError('默认用户组格式不正确')
-      if (!body.isDefault) {
-        const defaults = await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM user_groups WHERE is_default = 1')
-        if ((defaults?.count ?? 0) <= 1) throw new ApiError('至少需要保留一个默认用户组', 409)
-      }
       fields.push('is_default = ?'); values.push(body.isDefault ? 1 : 0)
     }
     try {
@@ -1068,7 +1244,6 @@ export function createApp(db: Database, config: AppConfig) {
     const group = (await listGroups()).find(item => item.id === id)
     if (!group) throw new ApiError('这个用户组不存在', 404)
     if (group.isSystem) throw new ApiError('系统用户组不可删除', 403)
-    if (group.isDefault) throw new ApiError('请先设定其他默认用户组，再删除此用户组', 409)
     if (!canAssignGroup(c.get('user')!, group)) throw new ApiError('你没有管理此用户组的权限', 403)
     if (group.memberCount > 0) throw new ApiError('该用户组仍有成员，请先为成员调整用户组', 409)
     await saveAccountChanges(c, [

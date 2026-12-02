@@ -42,6 +42,26 @@ test('public bootstrap returns grouped metadata, ranking and atomic click totals
   const after = await (await request('/api/bootstrap')).json()
   assert.equal(after.bookmarks.find((bookmark: { id: string }) => bookmark.id === 'github').clicks, before + 8)
   assert.equal(after.stats.totalClicks, initial.stats.totalClicks + 8)
+  assert.equal((await db.get<{ visits: number }>("SELECT SUM(visits) AS visits FROM bookmark_recent_visits WHERE bookmark_id = 'github'"))?.visits, 8)
+})
+
+test('spotlight ranks visible bookmarks by rolling 24-hour visits and returns all tied leaders', async t => {
+  const { db, request, login } = setup()
+  t.after(() => db.close())
+  const leaders = async (cookie?: string) => (await (await request('/api/bootstrap', 'GET', undefined, cookie)).json()).spotlightBookmarkIds
+  await db.run("INSERT INTO bookmark_recent_visits VALUES (unixepoch() - 86401, 'github', 100), (unixepoch() + 3600, 'mdn', 100)")
+  assert.deepEqual(await leaders(), [], 'old, future, and seeded cumulative visits do not qualify')
+  assert.equal((await request('/api/bookmarks/nonexistent/click', 'POST')).status, 404)
+  assert.equal((await request('/api/bookmarks/vercel/click', 'POST')).status, 200)
+  assert.equal((await request('/api/bookmarks/vercel/click', 'POST')).status, 200)
+  assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM bookmark_recent_visits WHERE visited_at <= unixepoch() - 86400'))?.count, 0)
+  await db.run("INSERT INTO bookmark_recent_visits VALUES (unixepoch() - 86300, 'github', 1)")
+  assert.deepEqual(await leaders(), ['vercel'])
+  assert.equal((await request('/api/bookmarks/github/click', 'POST')).status, 200)
+  assert.deepEqual(await leaders(), ['github', 'vercel'])
+  const owner = await login()
+  assert.equal((await request('/api/me/preferences', 'PATCH', { blockedTagIds: ['tag-example-1'] }, owner)).status, 200)
+  assert.deepEqual(await leaders(owner), ['vercel'])
 })
 
 test('bookmark voting allows one choice per user and ranks by net votes, clicks, and last edit', async t => {
@@ -256,6 +276,26 @@ test('admin writes require a signed cookie and same-origin requests', async t =>
   assert.equal((await response.json()).bookmark.pinned, false)
   const logout = await request('/api/auth/logout', 'POST', undefined, cookie)
   assert.match(logout.headers.get('set-cookie')!, /Max-Age=0/)
+  assert.equal((await request('/api/settings', 'GET', undefined, cookie)).status, 401)
+})
+
+test('logout revokes the current session and cleans up expired records', async t => {
+  const { db, request, login } = setup()
+  t.after(() => db.close())
+  const session = await login()
+  const anotherSession = await login()
+  assert.notEqual(session, anotherSession)
+  await db.run('INSERT INTO revoked_sessions (fingerprint,expires_at) VALUES (?,?)', ['expired-test-record', Date.now() - 1])
+  const blocked = await request('/api/auth/logout', 'POST', undefined, session, { 'Sec-Fetch-Site': 'same-site' })
+  assert.equal(blocked.status, 403)
+  assert.equal(blocked.headers.get('X-Frame-Options'), 'DENY')
+  assert.equal(blocked.headers.get('Referrer-Policy'), 'no-referrer')
+  assert.equal((await request('/api/auth/logout', 'POST', undefined, session, { Origin: 'http://localhost' })).status, 200)
+  assert.equal((await request('/api/settings', 'GET', undefined, session)).status, 401)
+  assert.equal((await request('/api/settings', 'GET', undefined, anotherSession)).status, 200)
+  assert.equal((await request('/api/auth/logout', 'POST', undefined, session)).status, 200)
+  assert.equal((await db.all('SELECT fingerprint FROM revoked_sessions')).length, 1)
+  assert.equal(await db.get('SELECT fingerprint FROM revoked_sessions WHERE fingerprint = ?', ['expired-test-record']), undefined)
 })
 
 test('configured public origin permits HTTPS reverse proxies without trusting arbitrary origins', async t => {
@@ -459,6 +499,11 @@ test('Cloudflare migration and local initialization produce the same schema and 
   migration.exec(readFileSync(new URL('../migrations/0015_bookmark_votes.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0016_account_management.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0017_user_levels.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0018_revoked_sessions.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0019_linuxdo_login.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0020_bookmark_recent_visits.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0021_level_groups.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0022_remove_regular_group.sql', import.meta.url), 'utf8'))
   for (const table of ['settings', 'categories', 'submissions', 'bookmarks', 'tags', 'bookmark_tags', 'submission_tags', 'users', 'user_groups', 'user_group_members', 'bookmark_categories', 'submission_categories', 'bookmark_editors', 'user_blocked_tags', 'owner_auth', 'operations', 'operation_changes', 'operation_tag_changes', 'operation_submission_changes', 'bookmark_revisions', 'operation_guards', 'operation_category_changes', 'user_favorites', 'favorite_revert_stash']) {
     assert.deepEqual(await local.all(`PRAGMA table_info(${table})`), migration.prepare(`PRAGMA table_info(${table})`).all())
   }
@@ -472,6 +517,10 @@ test('Cloudflare migration and local initialization produce the same schema and 
     'SELECT * FROM account_admin_events ORDER BY id',
     'SELECT * FROM user_levels ORDER BY user_id',
     'SELECT * FROM user_level_progress ORDER BY user_id',
+    'SELECT * FROM effective_user_group_members ORDER BY user_id,group_id',
+    'SELECT * FROM revoked_sessions ORDER BY fingerprint',
+    'SELECT * FROM linuxdo_login_states ORDER BY fingerprint',
+    'SELECT * FROM bookmark_recent_visits ORDER BY visited_at,bookmark_id',
     'SELECT id,submitter_id FROM submissions ORDER BY id',
     'SELECT * FROM settings ORDER BY key',
     'SELECT * FROM categories ORDER BY id',

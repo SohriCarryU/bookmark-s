@@ -34,11 +34,25 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   }
   const author = await login('author')
   const voters = [owner, await login('reviewer-one'), await login('reviewer-two')]
+  assert.equal((await request('/user-groups/group-level-1', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
+  assert.equal((await request('/user-groups/group-level-2', 'PATCH', { permissions: ['pin_category_bookmarks'] }, owner)).status, 200)
+  assert.equal((await request('/user-groups/group-level-3', 'PATCH', { permissions: [unlimitedQuotaPermission] }, owner)).status, 400)
+  assert.equal((await request('/users', 'POST', { username: 'direct-level', password, groupIds: ['group-level-3'] }, owner)).status, 403)
+  async function checkGroups(level: number, canAdd = false, canPin = false) {
+    const { user } = await (await request('/bootstrap', 'GET', undefined, author)).json()
+    assert.deepEqual(user.groups.map((group: { id: string }) => group.id), [`group-level-${level}`])
+    assert.equal(user.canAddBookmarks, canAdd)
+    assert.equal(user.canPinCategoryBookmarks, canPin)
+    const directory = await (await request(`/users/directory?group=group-level-${level}&q=author`, 'GET', undefined, owner)).json()
+    assert.equal(directory.total, 1)
+    assert.equal(directory.groups.find((group: { level?: number }) => group.level === level).assignable, false)
+  }
   const progress = async (): Promise<LevelProgress> => (await request('/me/level', 'GET', undefined, author)).json()
   const comment = (bookmarkId: string, body: string) => request(`/bookmarks/${bookmarkId}/comments`, 'POST', { body }, author)
   const commentsPath = '/bookmarks/github/comments'
   assert.equal((await request('/me/level')).status, 401)
   assert.deepEqual(await progress(), { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount: 0 })
+  await checkGroups(0)
   const competing = await Promise.all([comment('github', 'First comment'), comment('github', 'Another comment')])
   assert.deepEqual(competing.map(result => result.status).sort(), [201, 409])
   const oldest = await competing.find(result => result.status === 201)!.json()
@@ -71,6 +85,7 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   assert.equal((await progress()).level, 0)
   await approveSite(3, author)
   assert.equal((await progress()).level, 1)
+  await checkGroups(1, true)
   assert.deepEqual(await quota(), { used: 1, limit: 2 })
   for (const item of bookmarks) assert.equal((await favorite(item.id)).status, 200)
   assert.equal((await progress()).favoriteCount, 11)
@@ -87,6 +102,7 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   assert.equal((await progress()).level, 1)
   assert.equal((await like('github', oldest.id, voters[2])).status, 200)
   assert.equal((await progress()).level, 2)
+  await checkGroups(2, false, true)
   assert.equal((await like('github', oldest.id, voters[2], 'DELETE')).status, 200)
   assert.equal((await progress()).commentLikes, 2)
   assert.equal((await progress()).level, 2)
@@ -106,6 +122,9 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
     await approveSite(index, author)
   }
   assert.deepEqual(await progress(), { level: 3, approvedSites: 10, commentLikes: 12, favoriteCount: 11 })
+  await checkGroups(3)
+  const upgrades = await db.all<{ target: string }>("SELECT target_name AS target FROM account_admin_events WHERE action = 'level_upgrade' ORDER BY rowid")
+  assert.deepEqual(upgrades.map(event => event.target), ['author → 1 级', 'author → 2 级', 'author → 3 级'])
   assert.equal((await comment('github', 'Fourth comment')).status, 201)
   assert.deepEqual(await quota(), { used: 4, limit: 4 })
   assert.equal((await comment('github', 'A fifth won’t fit')).status, 409)
@@ -199,8 +218,15 @@ test('level four follows group permissions and its permission is hidden outside 
   for (const path of ['/bootstrap', '/users', '/users/directory', '/user-groups']) {
     const response = await call(path, 'GET', manager)
     assert.equal(response.status, 200)
-    assert.ok(!(await response.text()).includes(unlimitedQuotaPermission))
+    const payload = await response.text()
+    assert.ok(!payload.includes(unlimitedQuotaPermission))
+    assert.ok(!payload.includes('group-level-4'))
   }
+  assert.equal((await call('/users/directory?group=group-level-4', 'GET', manager)).status, 404)
+  const directory = await (await call('/users/directory?group=group-level-4', 'GET', owner)).json()
+  assert.deepEqual(directory.users.map((user: { username: string }) => user.username), ['admin', 'administrator', 'editor'])
+  assert.equal(directory.groups.find((entry: { id: string }) => entry.id === 'group-level-4').memberCount, 3)
+  assert.equal((await call('/user-groups/group-level-4', 'PATCH', owner, { permissions: [] })).status, 403)
   const groupList = await (await call('/user-groups', 'GET', manager)).json()
   assert.equal(groupList.groups.find((entry: { id: string }) => entry.id === editors.id).manageable, false)
   assert.equal((await call('/user-groups', 'POST', manager, { name: 'Forbidden grant', permissions: [unlimitedQuotaPermission] })).status, 403)
@@ -214,6 +240,7 @@ test('level four follows group permissions and its permission is hidden outside 
   for (const { id } of bookmarks.slice(0, 11)) assert.equal((await call('/me/favorites/' + id, 'PUT', editor)).status, 200)
   assert.equal((await call('/user-groups/' + editors.id, 'PATCH', owner, { permissions: [] })).status, 200)
   assert.equal(await level(editor), 0)
+  assert.equal((await (await call('/bootstrap', 'GET', editor)).json()).user.groups.find((group: { level?: number }) => group.level !== undefined).level, 0)
   assert.deepEqual(await quota(), { used: 5, limit: 1 })
   assert.equal((await call(commentPath, 'POST', editor, { body: 'Quota re-enabled' })).status, 409)
   assert.equal((await call('/me/favorites/' + bookmarks[11].id, 'PUT', editor)).status, 409)
@@ -238,4 +265,21 @@ test('upgrading links historical approvals to the original account and records e
   assert.equal(db.prepare("SELECT submitter_id FROM submissions WHERE id = 'past-account'").get()?.submitter_id, null)
   assert.equal(db.prepare("SELECT approved_sites FROM user_level_progress WHERE user_id = 'current-reader'").get()?.approved_sites, 3)
   assert.equal(db.prepare("SELECT level FROM user_levels WHERE user_id = 'current-reader'").get()?.level, 1)
+  const levelGroups = '0021_level_groups.sql'
+  for (const name of readdirSync(migrations).filter(name => name.endsWith('.sql') && name > upgrade && name < levelGroups).sort()) {
+    db.exec(readFileSync(new URL(name, migrations), 'utf8'))
+  }
+  db.exec(`DELETE FROM user_levels;
+    INSERT INTO user_groups (id,name) VALUES ('custom-level-name','1 级');
+    INSERT INTO user_group_members (user_id,group_id) VALUES ('current-reader','custom-level-name');`)
+  db.exec(readFileSync(new URL(levelGroups, migrations), 'utf8'))
+  assert.deepEqual(db.prepare("SELECT group_id FROM effective_user_group_members WHERE user_id = 'current-reader' ORDER BY group_id").all().map(row => row.group_id), ['custom-level-name', 'group-level-1'])
+  db.exec(`PRAGMA foreign_keys = ON;
+    UPDATE user_groups SET permissions = '["add_bookmarks"]' WHERE id = 'group-user';
+    INSERT INTO user_group_members (user_id,group_id) VALUES ('current-reader','group-user');
+    UPDATE user_groups SET permissions = '["pin_category_bookmarks"]' WHERE id = 'group-level-1';`)
+  db.exec(readFileSync(new URL('0022_remove_regular_group.sql', migrations), 'utf8'))
+  assert.equal(db.prepare("SELECT id FROM user_groups WHERE id = 'group-user'").get(), undefined)
+  assert.deepEqual(db.prepare("SELECT group_id FROM effective_user_group_members WHERE user_id = 'current-reader' ORDER BY group_id").all().map(row => row.group_id), ['custom-level-name', 'group-level-1'])
+  assert.equal(db.prepare("SELECT permissions FROM user_groups WHERE id = 'group-level-1'").get()?.permissions, '["pin_category_bookmarks"]')
 })

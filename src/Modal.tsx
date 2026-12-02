@@ -7,17 +7,27 @@ export default function Modal({
   children,
   onClose,
   wide = false,
+  className,
+  headingIcon,
+  closeDisabled = false,
 }: {
   title: string;
   subtitle?: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  className?: string;
+  headingIcon?: ReactNode;
+  closeDisabled?: boolean;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef(onClose);
+  function close() {
+    if (!closeDisabled) onClose();
+  }
+  const closeRef = useRef(close);
   const titleId = useId();
-  closeRef.current = onClose;
+  const descriptionId = subtitle ? `${titleId}-description` : undefined;
+  closeRef.current = close;
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -72,26 +82,29 @@ export default function Modal({
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) close();
       }}
     >
       <div
-        className={`modal-dialog${wide ? " modal-wide" : ""}`}
+        className={`modal-dialog${wide ? " modal-wide" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={descriptionId}
         tabIndex={-1}
         ref={dialogRef}
       >
         <div className="modal-header">
           <div>
+            {headingIcon}
             <h2 id={titleId}>{title}</h2>
-            {subtitle && <p>{subtitle}</p>}
+            {subtitle && <p id={descriptionId}>{subtitle}</p>}
           </div>
           <button
             type="button"
             className="icon-button modal-close"
-            onClick={onClose}
+            onClick={close}
+            disabled={closeDisabled}
             aria-label="关闭弹窗"
           >
             <X size={20} />

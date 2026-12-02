@@ -70,7 +70,7 @@ async function publicCollection(admin: APIRequestContext, allowUserAddBookmarks 
   expect((await admin.patch('/api/settings', { data: {
     siteMode: 'public', cacheSiteIcons: true,
   } })).ok()).toBeTruthy();
-  expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: allowUserAddBookmarks ? ['add_bookmarks'] : [] } })).ok()).toBeTruthy();
+  expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: allowUserAddBookmarks ? ['add_bookmarks'] : [] } })).ok()).toBeTruthy();
 }
 
 async function controlledIcons(page: Page) {

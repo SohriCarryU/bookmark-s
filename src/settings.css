@@ -38,6 +38,7 @@
 .settings-form-footer { display: flex; justify-content: flex-end; margin-top: 18px; }
 .settings-badge { display: inline-flex; flex-shrink: 0; color: #7c936a; background: #edf3e6; border-radius: 5px; padding: 3px 6px; font-size: 11px; line-height: 1.5; font-weight: 400; }
 .settings-permissions { display: flex; flex-direction: column; }
+.settings-registration { margin-top: 20px; padding-top: 17px; border-top: 1px solid #edf0e7; }
 .settings-permission-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 19px 0; border-bottom: 1px solid #edf0e7; }
 .settings-permission-row:first-child { padding-top: 0; }
 .settings-permission-row:last-child { border-bottom: 0; padding-bottom: 7px; }

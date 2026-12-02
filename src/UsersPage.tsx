@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, History, LoaderCircle, Plus, Search, ShieldC
 import { api, messageOf } from "./api";
 import { AccountDialog, CreateAccountDialog, DeleteGroupDialog, GroupDialog, formatAccountDate } from "./UserManagementForms";
 import { permissionLabels } from "../shared/permissions";
+import { levelLimits } from "../shared/user-levels";
 import type { AssignableGroup, ManagedUser, User, UserGroup } from "./types";
 import "./settings.css";
 import "./user-management.css";
@@ -14,6 +15,7 @@ type PageResult = { total: number; page: number; pageSize: number };
 type Directory = PageResult & {
   users: ManagedUser[];
   groups: AssignableGroup[];
+  canCreate: boolean;
   summary: { users: number; suspended: number };
 };
 type AdminEvent = { id: string; scope: "user" | "group"; action: string; actorName: string; targetName: string; createdAt: string };
@@ -74,7 +76,7 @@ function Accounts({ currentUser, initialGroup, version, onSaved }: {
   const directory = useAdminData<Directory>("/users/directory?" + params.toString(), version);
   const { data } = directory;
   const summary = data?.summary;
-  const canCreate = data?.groups.some((item) => item.assignable);
+  const canCreate = data?.canCreate;
   function saved(note: string) {
     setDialog(null);
     onSaved(note);
@@ -128,8 +130,8 @@ function Accounts({ currentUser, initialGroup, version, onSaved }: {
                 </div>
               </div>
               <div className="users-directory-groups">
-                {user.isOwner ? <span className="settings-badge">初始管理员</span>
-                  : (user.groups ?? []).map((entry) => <span className="settings-badge" key={entry.id}>{entry.name}</span>)}
+                {user.isOwner && <span className="settings-badge">初始管理员</span>}
+                {user.groups?.map((entry) => <span className="settings-badge" key={entry.id}>{entry.name}</span>)}
               </div>
               <span className={user.disabledAt ? "users-status suspended" : "users-status"}>{user.disabledAt ? "已停用" : "正常"}</span>
               <span className="users-last-login">{user.lastLoginAt ? formatAccountDate(user.lastLoginAt) : "暂无记录"}</span>
@@ -162,13 +164,15 @@ function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: Use
       <ContentState {...groups} loading={groups.loading && !groups.data}>
         <div className="users-group-directory" aria-busy={groups.loading}>
           {groups.data?.groups.map((group) => {
-            const canEdit = (!group.isSystem || group.id === "group-user") && (group.manageable ??
+            const limits = group.level !== undefined && group.level !== 4 ? levelLimits[group.level] : undefined;
+            const canEdit = (!group.isSystem || !!limits) && (group.manageable ??
               (currentUser.isOwner || group.permissions.every((permission) => currentUser.permissions?.includes(permission))));
             return <article className="users-group-entry" key={group.id}>
               <div className="users-group-copy">
-                <h3>{group.name} {group.isSystem && <span className="settings-badge">系统</span>}
+                <h3>{group.name} {group.isSystem && <span className="settings-badge">{group.level === undefined ? "系统" : "自动"}</span>}
                   {group.isDefault && <span className="settings-badge">默认</span>}</h3>
                 {group.description && <p>{group.description}</p>}
+                {limits && <p>每条书签可评论 {limits.comments} 条，个人收藏上限 {limits.favorites.toLocaleString("zh-CN")} 个。</p>}
                 {group.permissions.length ? <details className="users-group-permissions">
                   <summary>{group.permissions.length} 项功能权限</summary>
                   <ul>{group.permissions.map((permission) => <li className="settings-badge" key={permission}>{permissionLabels[permission]}</li>)}</ul>
@@ -180,7 +184,7 @@ function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: Use
                   : <span>{group.memberCount ?? 0} 位成员</span>}
                 {canEdit && <button type="button" className="secondary-button" aria-label={"编辑 " + group.name}
                   onClick={() => setDialog({ action: "edit", group })}>编辑</button>}
-                {canEdit && !group.isSystem && !group.isDefault && !group.memberCount && <button type="button" className="danger-button"
+                {canEdit && !group.isSystem && !group.memberCount && <button type="button" className="danger-button"
                   aria-label={"删除 " + group.name} onClick={() => setDialog({ action: "delete", group })}>删除</button>}
               </div>
             </article>;
@@ -197,6 +201,7 @@ const eventLabels: Record<string, string> = {
   create: "创建账号", password_reset: "重置密码", groups_update: "调整用户组", suspend: "停用账号",
   activate: "恢复账号", revoke_sessions: "强制下线", delete: "删除账号",
   group_create: "创建用户组", group_update: "更新用户组", group_delete: "删除用户组",
+  level_upgrade: "达到升级条件",
 };
 
 function ActivityLog({ version }: { version: number }) {

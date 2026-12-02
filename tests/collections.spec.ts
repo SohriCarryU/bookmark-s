@@ -31,7 +31,7 @@ test.afterEach(async () => {
     if (!originalUserIds.has(user.id)) expect((await admin.delete(`/api/users/${user.id}`)).ok()).toBeTruthy();
   }
   expect((await admin.patch('/api/settings', { data: { siteMode: 'public' } })).ok()).toBeTruthy();
-  expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: [] } })).ok()).toBeTruthy();
+  expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: [] } })).ok()).toBeTruthy();
 });
 test.afterAll(async () => { await admin.dispose(); });
 

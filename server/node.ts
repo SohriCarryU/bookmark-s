@@ -15,13 +15,15 @@ import { createWebDavBackupService } from './webdav-backup.js'
 import { createNodeWebDavFetcher } from './node-webdav-fetch.js'
 import { createS3BackupService } from './s3-backup.js'
 import { createNodeS3Fetcher } from './node-s3-fetch.js'
+import { siteSecurityHeaders, validProductionSecrets } from '../shared/security.js'
 
 const production = process.env.NODE_ENV === 'production'
 const adminPassword = process.env.ADMIN_PASSWORD || (production ? '' : 'bookmark-s-demo')
 const sessionSecret = process.env.SESSION_SECRET || (production ? '' : randomBytes(48).toString('hex'))
 const resolveClientIp = createClientIpResolver(process.env.TRUSTED_PROXIES)
-if (production && adminPassword.length < 10) throw new Error('Production requires ADMIN_PASSWORD with at least 10 characters.')
-if (production && sessionSecret.length < 32) throw new Error('Production requires SESSION_SECRET with at least 32 characters.')
+if (production && !validProductionSecrets(adminPassword, sessionSecret)) {
+  throw new Error('Production requires a unique ADMIN_PASSWORD (10+ characters) and SESSION_SECRET (32+ characters). Replace the example values.')
+}
 const databasePath = resolve(process.env.DB_PATH || 'data/bookmark-s.sqlite')
 mkdirSync(dirname(databasePath), { recursive: true })
 const db = createSqliteDatabase(databasePath)
@@ -32,8 +34,9 @@ const app = createApp(db, {
   adminPassword,
   sessionSecret,
   publicOrigin: process.env.PUBLIC_URL,
+  linuxDo: { clientId: process.env.LINUXDO_CLIENT_ID, clientSecret: process.env.LINUXDO_CLIENT_SECRET },
   resolveBookmarkSnapshot: createBookmarkSnapshotResolver(process.env.CF_SCREENSHOT_ACCOUNT_ID, process.env.CF_SCREENSHOT_API_TOKEN),
-  secureCookies: process.env.SECURE_COOKIES === undefined ? production : process.env.SECURE_COOKIES === 'true',
+  secureCookies: process.env.SECURE_COOKIES !== 'false' && (production || process.env.SECURE_COOKIES === 'true'),
   resolveSiteIcon: createSiteIconResolver(createNodeIconFetcher()),
   webdav,
   s3,
@@ -43,11 +46,15 @@ const app = createApp(db, {
 })
 
 if (production) {
+  app.use('*', async (c, next) => {
+    for (const [name, value] of Object.entries(siteSecurityHeaders)) c.header(name, value)
+    await next()
+  })
   app.use('*', serveStatic({ root: './dist' }))
   app.get('*', serveStatic({ path: './dist/index.html' }))
 }
 const port = Number(process.env.PORT || 8787)
-const hostname = process.env.HOST || '0.0.0.0'
+const hostname = process.env.HOST || '127.0.0.1'
 const server = serve({ fetch: app.fetch, port, hostname }, () => {
   console.log(`bookmark-s API ready at http://${hostname}:${port}`)
   if (!production && !process.env.ADMIN_PASSWORD) console.log('Development account: admin / bookmark-s-demo (set ADMIN_PASSWORD for your own instance).')

@@ -31,7 +31,7 @@ export default function LevelsPage({ progress, onShare, onRefresh }: { progress:
       <div className="levels-section-heading">
         <h2 id="levels-progress">升级进度</h2>
         <div className="levels-actions">
-          {level < 3 && <button type="button" className="secondary-button" onClick={onShare}><Globe2 size={15} />提交网站</button>}
+          {level < 3 && <button type="button" className="secondary-button" onClick={onShare}><Globe2 size={15} />提交书签</button>}
           <button type="button" className="icon-button" aria-label="刷新升级进度" title="刷新升级进度" disabled={refreshing} onClick={() => void refresh()}>
             <RefreshCw size={15} className={refreshing ? "spin" : undefined} />
           </button>
@@ -43,7 +43,7 @@ export default function LevelsPage({ progress, onShare, onRefresh }: { progress:
           const completed = level >= target;
           const current = level === index;
           const milestones = [
-            { label: "网站通过审核", value: approvedSites, target: task.approvedSites, Icon: Globe2 },
+            { label: "书签通过审核", value: approvedSites, target: task.approvedSites, Icon: Globe2 },
             { label: "评论收到的赞", value: commentLikes, target: task.commentLikes, Icon: ThumbsUp },
           ].filter((item) => item.target > 0);
           return <li key={target} className={current ? "levels-step current" : "levels-step"} aria-current={current ? "step" : undefined}>
@@ -59,7 +59,7 @@ export default function LevelsPage({ progress, onShare, onRefresh }: { progress:
           </li>;
         })}
       </ol>
-      <p className="levels-note">累计通过审核 {format.format(approvedSites)} 个网站，收到 {format.format(commentLikes)} 个有效评论赞。</p>
+      <p className="levels-note">累计通过审核 {format.format(approvedSites)} 条书签，收到 {format.format(commentLikes)} 个有效评论赞。</p>
     </section>}
 
     <section className="settings-card" aria-labelledby="levels-permissions">

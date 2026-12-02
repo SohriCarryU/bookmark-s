@@ -33,7 +33,7 @@ function setup(wrapDatabase?: (db: Database) => Database, filename = ':memory:')
 }
 
 async function setGroupPermissions(db: Database, permissions: string[]) {
-  await db.run("UPDATE user_groups SET permissions = ? WHERE id = 'group-user'", [JSON.stringify(permissions)])
+  await db.run("UPDATE user_groups SET permissions = ? WHERE id = 'group-level-0'", [JSON.stringify(permissions)])
 }
 
 test('admin manages accounts with salted hashes, validated names, and an immutable environment owner', async t => {
@@ -135,7 +135,7 @@ test('user-group permissions apply to existing sessions and ignore old per-user 
   const cookies = [await login(first.username, password), await login(second.username, password)]
   // Old installations may still contain individual grants; these must not affect capabilities.
   await db.run('UPDATE users SET can_add_bookmarks = 1 WHERE id = ?', [first.id])
-  const defaults = { siteMode: 'public', cacheSiteIcons: true }
+  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), defaults)
   for (const permissions of [[], ['add_bookmarks'], ['pin_category_bookmarks'], ['pin_all_bookmarks'], ['add_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'], []]) {
     await setGroupPermissions(db, permissions)
@@ -176,7 +176,7 @@ test('settings partially update atomically and pin-only users cannot change any 
   assert.equal(reader.canPinAllBookmarks, false)
   assert.equal(reader.canAddBookmarks, false)
   const cookie = await login(reader.username, password)
-  const settings = { siteMode: 'public', cacheSiteIcons: true }
+  const settings = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), settings)
   for (const changes of [{}, { unknown: true }, { allowUserAddBookmarks: 'true' }, { allowUserPinCategoryBookmarks: 1 }, { allowUserPinAllBookmarks: 'no' }, { siteMode: 'invalid' }, { allowUserPinCategoryBookmarks: false, cacheSiteIcons: null }]) {
     assert.equal((await request('/api/settings', 'PATCH', changes, owner)).status, 400)
@@ -203,7 +203,7 @@ test('server icon caching defaults on and only administrators can change it with
   const { db, request, login, createUser } = setup()
   t.after(() => db.close())
   const owner = await login()
-  const defaults = { siteMode: 'public', cacheSiteIcons: true }
+  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
   assert.equal(await db.get("SELECT value FROM settings WHERE key = 'cache_site_icons'"), undefined)
   assert.equal((await (await request('/api/bootstrap')).json()).cacheSiteIcons, true)
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), defaults)
@@ -306,7 +306,7 @@ test('private mode returns an empty anonymous bootstrap and blocks every content
   assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'secret' }, owner)).status, 400)
   assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private' }, owner)).status, 200)
   assert.deepEqual(await (await request('/api/bootstrap')).json(), {
-    siteMode: 'private', cacheSiteIcons: true, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
+    siteMode: 'private', cacheSiteIcons: true, registrationDisabled: false, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
     stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
   })
   for (const [path, method, body] of [
@@ -374,7 +374,7 @@ test('directory filters and paginates accounts, and lifecycle actions preserve u
   const firstSession = await login(reader.username, password)
   const secondSession = await login(reader.username, password)
   const state = async (query = '') => (await (await request('/api/users/directory?' + query, 'GET', undefined, owner)).json())
-  const firstList = await state('q=lifecycle&group=group-user&status=active')
+  const firstList = await state('q=lifecycle&group=group-level-0&status=active')
   assert.equal(firstList.total, 1)
   assert.equal(firstList.users[0].id, reader.id)
   assert.ok(firstList.users[0].createdAt)
@@ -473,8 +473,9 @@ test('pending delegated writes fail when the actor loses management access', asy
   const ordinary = await createUser(owner, 'target')
   const delegate = await login(staff.username, password)
   assert.equal((await request('/api/user-groups', 'GET', undefined, delegate)).status, 403)
-  assert.ok((await (await request('/api/users/directory', 'GET', undefined, delegate)).json())
-    .groups.some((entry: { id: string; assignable: boolean }) => entry.id === 'group-user' && entry.assignable))
+  const directory = await (await request('/api/users/directory', 'GET', undefined, delegate)).json()
+  assert.equal(directory.canCreate, true)
+  assert.equal(directory.groups.find((entry: { id: string }) => entry.id === 'group-level-0').assignable, false)
   target = ordinary.id
   const pending = request(`/api/users/${ordinary.id}`, 'PATCH', { status: 'suspended' }, delegate)
   await read
@@ -484,6 +485,54 @@ test('pending delegated writes fail when the actor loses management access', asy
   const active = await (await request('/api/users/directory?q=target&status=active', 'GET', undefined, owner)).json()
   assert.equal(active.total, 1)
   assert.equal((await request('/api/users/activity', 'GET', undefined, delegate)).status, 403)
+})
+
+test('accounts can rely on their level alone and delegates cannot grant elevated level permissions', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const createGroup = async (name: string, permissions: string[], isDefault = false) => {
+    const response = await request('/api/user-groups', 'POST', { name, permissions, isDefault }, owner)
+    assert.equal(response.status, 201)
+    return (await response.json()).group
+  }
+  const support = await createGroup('Account support', ['manage_users'])
+  const staff = await createUser(owner, 'delegate', { groupIds: [support.id] })
+  await db.run('INSERT INTO user_levels (user_id,level) VALUES (?,1)', [staff.id])
+  const delegate = await login(staff.username, password)
+  const scopedDefault = await createGroup('Default supplement', ['pin_category_bookmarks'], true)
+  const withDefault = await createUser(owner, 'with-default')
+  assert.ok(withDefault.groups.some((group: { id: string }) => group.id === scopedDefault.id))
+  const cleared = await request(`/api/users/${withDefault.id}`, 'PATCH', { groupIds: [] }, owner)
+  assert.equal(cleared.status, 200)
+  assert.deepEqual((await cleared.json()).user.groups.map((group: { id: string }) => group.id), ['group-level-0'])
+  assert.equal((await request(`/api/user-groups/${scopedDefault.id}`, 'PATCH', { isDefault: false }, owner)).status, 200)
+  assert.equal((await request(`/api/user-groups/${scopedDefault.id}`, 'DELETE', undefined, owner)).status, 200)
+  const withLevelOnly = await createUser(delegate, 'level-only', { groupIds: [] })
+  assert.deepEqual(withLevelOnly.groups.map((group: { id: string }) => group.id), ['group-level-0'])
+  await setGroupPermissions(db, ['add_bookmarks'])
+  assert.equal((await (await request('/api/users/directory', 'GET', undefined, delegate)).json()).canCreate, false)
+  assert.equal((await request('/api/users', 'POST', { username: 'forbidden-level-grant', password, groupIds: [] }, delegate)).status, 403)
+})
+
+test('delegated site settings and database backup permissions are independent', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  for (const [username, permission] of [['site-editor', 'manage_settings'], ['backup-operator', 'manage_backups']]) {
+    const created = await request('/api/user-groups', 'POST', { name: username, permissions: [permission] }, owner)
+    assert.equal(created.status, 201)
+    await createUser(owner, username, { groupIds: [(await created.json()).group.id] })
+  }
+  const editor = await login('site-editor', password)
+  const operator = await login('backup-operator', password)
+  assert.equal((await request('/api/settings', 'GET', undefined, editor)).status, 200)
+  assert.equal((await request('/api/settings', 'GET', undefined, operator)).status, 403)
+  for (const service of ['s3', 'webdav']) {
+    assert.equal((await request('/api/settings/' + service, 'GET', undefined, editor)).status, 403)
+    assert.equal((await request('/api/settings/' + service + '/backup', 'POST', undefined, editor)).status, 403)
+    assert.equal((await request('/api/settings/' + service, 'GET', undefined, operator)).status, 503)
+  }
 })
 
 test('a concurrent password reset cannot undo an administrator demotion', async t => {
@@ -551,7 +600,7 @@ test('account migration preserves old content and keeps mode, users and authors 
   }
 })
 
-test('legacy site permissions migrate into the default user group without changing accounts or content', async () => {
+test('legacy account and bookmark data survives removal of the regular user group', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'bookmark-s-site-permissions-'))
   const filename = join(directory, 'data.sqlite')
   const old = new DatabaseSync(filename)
@@ -562,7 +611,7 @@ test('legacy site permissions migrate into the default user group without changi
   old.exec("UPDATE settings SET value = 'private' WHERE key = 'site_mode'")
   old.exec("INSERT INTO settings (key,value) VALUES ('allow_user_add_bookmarks','1'),('allow_user_pin_bookmarks','1')")
   old.exec("UPDATE bookmarks SET created_by = 'Legacy', clicks = 8899 WHERE id = 'github'")
-  const originalUsers = old.prepare('SELECT *,NULL AS disabled_at,NULL AS last_login_at FROM users ORDER BY id').all()
+  const originalUsers = old.prepare('SELECT *,NULL AS disabled_at,NULL AS last_login_at,NULL AS linuxdo_id FROM users ORDER BY id').all()
   const originalBookmarks = old.prepare('SELECT *,NULL AS icon_url FROM bookmarks ORDER BY id').all()
   old.close()
   let db = createSqliteDatabase(filename)
@@ -570,10 +619,12 @@ test('legacy site permissions migrate into the default user group without changi
     assert.deepEqual(await db.all('SELECT * FROM users ORDER BY id'), originalUsers)
     assert.deepEqual(await db.all('SELECT * FROM bookmarks ORDER BY id'), originalBookmarks)
     assert.equal((await db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'site_mode'"))?.value, 'private')
-    assert.deepEqual(JSON.parse((await db.get<{ permissions: string }>("SELECT permissions FROM user_groups WHERE id = 'group-user'"))!.permissions), ['add_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'])
+    assert.equal(await db.get("SELECT id FROM user_groups WHERE id = 'group-user'"), undefined)
+    assert.equal((await db.get<{ group_id: string }>("SELECT group_id FROM effective_user_group_members WHERE user_id = 'legacy'"))?.group_id, 'group-level-0')
+    assert.equal((await db.get<{ permissions: string }>("SELECT permissions FROM user_groups WHERE id = 'group-level-0'"))?.permissions, '[]')
     db.close()
     db = createSqliteDatabase(filename)
-    assert.deepEqual(JSON.parse((await db.get<{ permissions: string }>("SELECT permissions FROM user_groups WHERE id = 'group-user'"))!.permissions), ['add_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'])
+    assert.equal(await db.get("SELECT id FROM user_groups WHERE id = 'group-user'"), undefined)
     assert.deepEqual(await db.all('SELECT * FROM users ORDER BY id'), originalUsers)
     assert.deepEqual(await db.all('SELECT * FROM bookmarks ORDER BY id'), originalBookmarks)
   } finally {

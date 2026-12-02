@@ -79,7 +79,7 @@ export function availableNavigation(state: NavigationState, data: Bootstrap | nu
   const permissions = new Set(data.user?.permissions ?? []);
   const can = (permission: PermissionKey) => !!data.user && (data.user.isOwner || permissions.has(permission));
   const restrictedView = state.view === "settings" || state.view === "users" || state.view === "operations";
-  const allowed = state.view === "settings" ? can("manage_settings") : state.view === "users" ? (can("manage_users") || can("manage_groups")) : state.view === "operations" ? can("view_operations") : true;
+  const allowed = state.view === "settings" ? (can("manage_settings") || can("manage_backups")) : state.view === "users" ? (can("manage_users") || can("manage_groups")) : state.view === "operations" ? can("view_operations") : true;
   const personalView = state.view === "personalization" || state.view === "levels";
   const view = (restrictedView && !allowed) || (!data.user && personalView) ? "bookmarks" : state.view;
   const requestedFilter = state.filter === "favorites" && !data.user ? "all" : state.filter;

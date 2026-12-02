@@ -143,7 +143,7 @@ test('creation records trusted actor identity and retains it after account delet
   t.after(() => db.close())
   const owner = await login()
   const member = await account(owner, 'contributor')
-  assert.equal((await request('/api/user-groups/group-user', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
+  assert.equal((await request('/api/user-groups/group-level-0', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
   const created = await mutate(owner, 'create', '/api/bookmarks', 'POST', { ...input, actorName: 'forged', actorId: 'owner', createdBy: 'forged' }, member.cookie)
   assert.equal(created.operation.actorName, 'contributor')
   assert.equal(created.operation.actorId, member.user.id)
@@ -260,11 +260,13 @@ test('deletion revert restores the full saved bookmark including click count and
   const before = await bookmark(id, owner)
   const deleted = await mutate(owner, 'delete', `/api/bookmarks/${id}`, 'DELETE')
   assert.equal(await bookmark(id, owner), undefined)
+  assert.deepEqual((await (await request('/api/bootstrap')).json()).spotlightBookmarkIds, [])
   const snapshots = await detail(deleted.operation.id, owner)
   assert.equal(snapshots.changes[0].before?.id, id)
   assert.equal(snapshots.changes[0].after, null)
   await mutate(owner, 'revert', `/api/operations/${deleted.operation.id}/revert`, 'POST')
   assert.deepEqual(await bookmark(id, owner), before)
+  assert.deepEqual((await (await request('/api/bootstrap')).json()).spotlightBookmarkIds, [id])
 })
 
 test('later changes prevent stale reverts and reversing them allows earlier edits to be undone in order', async t => {

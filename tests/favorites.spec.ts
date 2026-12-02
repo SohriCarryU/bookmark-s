@@ -54,8 +54,8 @@ test.describe('persisted personal favorites', () => {
     previousSettings = { siteMode: data.siteMode };
     expect((await admin.patch('/api/settings', { data: { siteMode: 'public' } })).ok()).toBeTruthy();
     const { groups }: { groups: UserGroup[] } = await (await admin.get('/api/user-groups')).json();
-    previousMemberPermissions = groups.find(group => group.id === 'group-user')!.permissions;
-    expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: [] } })).ok()).toBeTruthy();
+    previousMemberPermissions = groups.find(group => group.id === 'group-level-0')!.permissions;
+    expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: [] } })).ok()).toBeTruthy();
   });
   test.afterEach(async () => {
     for (const id of bookmarkIds.splice(0)) expect((await admin.delete(`/api/bookmarks/${id}`)).ok()).toBeTruthy();
@@ -63,7 +63,7 @@ test.describe('persisted personal favorites', () => {
       if (!originalTagIds.has(tag.id) && tag.name === 'E2E Favorites') expect((await admin.delete(`/api/tags/${tag.id}`)).ok()).toBeTruthy();
     }
     for (const id of userIds.splice(0)) expect((await admin.delete(`/api/users/${id}`)).ok()).toBeTruthy();
-    expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: previousMemberPermissions } })).ok()).toBeTruthy();
+    expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: previousMemberPermissions } })).ok()).toBeTruthy();
     expect((await admin.patch('/api/settings', { data: previousSettings })).ok()).toBeTruthy();
   });
   test.afterAll(async () => { await admin.dispose(); });

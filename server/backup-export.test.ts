@@ -26,6 +26,7 @@ test('a SQL backup restores every business table, account, favorite, relation an
     { sql: "INSERT INTO user_blocked_tags (user_id,tag_id) VALUES ('reader','tag-example-1')" },
     { sql: "INSERT INTO bookmark_editors (bookmark_id,username) VALUES ('github','Reader')" },
     { sql: "UPDATE bookmarks SET icon_url = ? WHERE id = 'github'", params: ['https://icons.example.com/library.svg?variant=dark&size=64'] },
+    { sql: "UPDATE bookmarks SET clicks = clicks + 1 WHERE id = 'github'" },
     { sql: "INSERT INTO bookmark_categories (bookmark_id,category_id,pinned,position) VALUES ('github','learning',1,2)" },
     { sql: "INSERT INTO submissions (id,title,url,category_id,created_by) VALUES ('pending-review','Review me','https://pending.example','learning','Reader')" },
     { sql: "INSERT INTO submission_tags (submission_id,tag_id) VALUES ('pending-review','tag-example-2')" },
@@ -48,7 +49,8 @@ test('a SQL backup restores every business table, account, favorite, relation an
   assert.equal(backup.tableCount, tables.length)
   let expectedRows = 0
   for (const { name } of tables) {
-    const query = `SELECT * FROM ${quoted(name)} ORDER BY rowid`
+    const columns = await source.all<{ name: string }>('SELECT name FROM pragma_table_info(?) ORDER BY cid', [name])
+    const query = `SELECT * FROM ${quoted(name)} ORDER BY ${columns.map(column => quoted(column.name)).join(',')}`
     const rows = await source.all(query)
     expectedRows += rows.length
     assert.deepEqual(restored.prepare(query).all(), rows, name)

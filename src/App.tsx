@@ -46,7 +46,8 @@ import {
   X,
 } from "lucide-react";
 import { api, messageOf } from "./api";
-import { BookmarkModal, CategoryModal, LoginModal } from "./Forms";
+import { BookmarkModal, CategoryModal } from "./Forms";
+import LoginModal from "./LoginModal";
 import DeleteCategoryModal from "./DeleteCategoryModal";
 import CategoryOrderModal from "./CategoryOrderModal";
 import Modal from "./Modal";
@@ -68,10 +69,11 @@ import useFavorites from "./useFavorites";
 import type { Bookmark, Bootstrap, Category, Submission } from "./types";
 import type { PermissionKey } from "../shared/permissions";
 import { compareBookmarkPopularity, type BookmarkVote } from "../shared/bookmark-ranking";
+import { linuxDoBookmarkParam, linuxDoResultParam } from "../shared/linuxdo-login";
 
 type ModalState =
   | null
-  | { kind: "login"; returnToBookmarkId?: string }
+  | { kind: "login"; returnToBookmarkId?: string; initialError?: string }
   | { kind: "share" }
   | { kind: "category"; category?: Category }
   | { kind: "delete-category"; category: Category }
@@ -89,6 +91,14 @@ const compact = new Intl.NumberFormat("en", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
+const linuxDoErrors = new Map([
+  ["cancelled", "已取消 Linux DO 授权，可以重新登录。"],
+  ["expired", "Linux DO 授权已失效，请重新发起登录。"],
+  ["denied", "此 Linux DO 账号暂时无法访问本站，请联系管理员。"],
+  ["unavailable", "暂时无法通过 Linux DO 登录，请稍后重试。"],
+  ["signup-closed", "本站暂未开放 Linux DO 注册，请联系管理员。"],
+  ["name-conflict", "该 Linux DO 论坛用户名已被本站占用，请联系管理员。"],
+]);
 function domain(url: string) {
   try {
     return new URL(url).hostname.replace(/^www\./, "");
@@ -152,12 +162,33 @@ export default function App() {
   const canManageUsers = can("manage_users");
   const canManageGroups = can("manage_groups");
   const canManageSettings = can("manage_settings");
+  const canManageBackups = can("manage_backups");
+  const canOpenSettings = canManageSettings || canManageBackups;
   const canManageCategories = can("manage_categories");
   const canManageTags = can("manage_tags");
   const canViewOperations = can("view_operations");
   const canReviewSubmissions = can("review_submissions");
   const canViewContent = data?.canViewContent ?? false;
   const hasLoadedData = data !== null;
+
+  useEffect(() => {
+    if (!data) return;
+    const url = new URL(window.location.href);
+    const result = url.searchParams.get(linuxDoResultParam);
+    if (!result) return;
+    const bookmarkId = url.searchParams.get(linuxDoBookmarkParam);
+    const visibleBookmark = data.bookmarks.find((bookmark) => bookmark.id === bookmarkId);
+    url.searchParams.delete(linuxDoResultParam);
+    url.searchParams.delete(linuxDoBookmarkParam);
+    window.history.replaceState(window.history.state, "", url);
+    if (result === "success" && data.user) {
+      if (visibleBookmark) setModal({ kind: "bookmark-detail", bookmarkId: visibleBookmark.id });
+      setToast({ message: "欢迎回来" });
+    } else if (!data.user) {
+      const initialError = linuxDoErrors.get(result === "success" ? "expired" : result);
+      if (initialError) setModal({ kind: "login", returnToBookmarkId: visibleBookmark?.id, initialError });
+    }
+  }, [data]);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 700px)");
@@ -485,13 +516,15 @@ export default function App() {
       setSelectedBookmarkIds(ids.slice(0, 200));
     }
   }
-  const spotlight = useMemo(
-    () =>
-      [...bookmarks].sort(
-        (a, b) => Number(b.pinned) - Number(a.pinned) || compareBookmarkPopularity(a, b, bookmarkRankings),
-      )[0],
-    [bookmarks, bookmarkRankings],
-  );
+  const [spotlightChoice] = useState(Math.random);
+  const spotlightIds = data?.spotlightBookmarkIds;
+  const spotlight = useMemo(() => {
+    const leaders = new Set(spotlightIds);
+    const topBookmarks = bookmarks.filter((bookmark) => leaders.has(bookmark.id));
+    const candidates = topBookmarks.length ? topBookmarks : [...bookmarks];
+    candidates.sort((a, b) => a.id.localeCompare(b.id));
+    return candidates[Math.floor(spotlightChoice * candidates.length)];
+  }, [bookmarks, spotlightIds, spotlightChoice]);
 
   function updateBookmark(bookmark: Bookmark) {
     setData((current) =>
@@ -831,7 +864,7 @@ export default function App() {
                 <span>用户管理</span>
               </button>
             )}
-            {canManageSettings && (
+            {canOpenSettings && (
               <button
                 className={`nav-item settings-nav${view === "settings" ? " active" : ""}`}
                 aria-current={view === "settings" ? "page" : undefined}
@@ -962,10 +995,13 @@ export default function App() {
               )}
             </div>
           </header>
-          {canManageSettings && view === "settings" ? (
+          {canOpenSettings && view === "settings" ? (
             <main className="main-content">
               <SettingsPage
-                settings={{ siteMode: data!.siteMode, cacheSiteIcons: data?.cacheSiteIcons ?? true }}
+                settings={{ siteMode: data!.siteMode, cacheSiteIcons: data?.cacheSiteIcons ?? true, registrationDisabled: data?.registrationDisabled ?? false }}
+                linuxDoSettings={data?.linuxDoSettings}
+                canManageSettings={canManageSettings}
+                canManageBackups={canManageBackups}
                 onChanged={refreshData}
                 onNotify={(message, error) => setToast({ message, error })}
               />
@@ -1531,6 +1567,9 @@ export default function App() {
       )}
       {modal?.kind === "login" && (
         <LoginModal
+          providers={data?.loginProviders}
+          returnToBookmarkId={modal.returnToBookmarkId}
+          initialError={modal.initialError}
           onClose={() => setModal(modal.returnToBookmarkId
             ? { kind: "bookmark-detail", bookmarkId: modal.returnToBookmarkId } : null)}
           onLogin={(user) => {

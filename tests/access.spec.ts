@@ -201,21 +201,21 @@ test.describe('persisted accounts and settings', () => {
     return page.locator('article.users-account').filter({ has: page.getByText(username, { exact: true }) });
   }
 
-  async function updateDefaultPermissions(page: Page, add: boolean, pin: boolean) {
-    await page.getByRole('button', { name: '编辑 普通用户', exact: true }).click();
-    const editor = page.getByRole('dialog', { name: '编辑 普通用户', exact: true });
+  async function updateLevelZeroPermissions(page: Page, add: boolean, pin: boolean) {
+    await page.getByRole('button', { name: '编辑 0 级', exact: true }).click();
+    const editor = page.getByRole('dialog', { name: '编辑 0 级', exact: true });
     await editor.getByRole('checkbox', { name: '添加书签', exact: true }).setChecked(add);
     await editor.getByRole('checkbox', { name: '置顶全部书签', exact: true }).setChecked(pin);
-    const saved = page.waitForResponse(response => response.url().endsWith('/api/user-groups/group-user') && response.request().method() === 'PATCH');
+    const saved = page.waitForResponse(response => response.url().endsWith('/api/user-groups/group-level-0') && response.request().method() === 'PATCH');
     await editor.getByRole('button', { name: '保存用户组', exact: true }).click();
     expect((await saved).ok()).toBeTruthy();
     await expect(editor).toHaveCount(0);
   }
 
-  test('default-group permissions grant independent add and pin access and preserve authorship after revocation', async ({ page, context, browser, baseURL }) => {
+  test('level-zero permissions grant independent add and pin access and preserve authorship after revocation', async ({ page, context, browser, baseURL }) => {
     const { groups } = await (await admin.get('/api/user-groups')).json();
-    const originalPermissions = groups.find((group: { id: string }) => group.id === 'group-user').permissions;
-    expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: [] } })).ok()).toBeTruthy();
+    const originalPermissions = groups.find((group: { id: string }) => group.id === 'group-level-0').permissions;
+    expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: [] } })).ok()).toBeTruthy();
     const username = `e2e-member-${Date.now()}`;
     const secondUsername = `e2e-second-${Date.now()}`;
     for (const name of [username, secondUsername]) {
@@ -225,7 +225,7 @@ test.describe('persisted accounts and settings', () => {
     await page.goto('/');
     await page.getByRole('button', { name: '用户管理', exact: true }).click();
     await page.getByRole('button', { name: '用户组与权限', exact: true }).click();
-    await expect(page.getByRole('button', { name: '编辑 普通用户', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '编辑 0 级', exact: true })).toBeVisible();
     await page.setViewportSize({ width: 320, height: 844 });
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await page.setViewportSize({ width: 1440, height: 1000 });
@@ -244,7 +244,7 @@ test.describe('persisted accounts and settings', () => {
       expect((await memberContext.request.post('/api/bookmarks', { data: bookmarkInput })).status()).toBe(403);
       expect((await memberContext.request.get('/api/users')).status()).toBe(403);
 
-      await updateDefaultPermissions(page, true, false);
+      await updateLevelZeroPermissions(page, true, false);
       const secondAllowed: Bootstrap = await (await secondMember.get('/api/bootstrap')).json();
       expect(secondAllowed.user).toMatchObject({ canAddBookmarks: true, canPinBookmarks: false });
       await member.reload();
@@ -264,7 +264,7 @@ test.describe('persisted accounts and settings', () => {
       const bookmark = stored.bookmarks.find(item => item.url === bookmarkInput.url)!;
       expect(bookmark.createdBy).toBe(username);
 
-      await updateDefaultPermissions(page, true, true);
+      await updateLevelZeroPermissions(page, true, true);
       const secondPin: Bootstrap = await (await secondMember.get('/api/bootstrap')).json();
       expect(secondPin.user).toMatchObject({ canAddBookmarks: true, canPinBookmarks: true });
       await member.reload();
@@ -276,14 +276,14 @@ test.describe('persisted accounts and settings', () => {
       expect((await secondMember.patch(`/api/bookmarks/${bookmark.id}`, { data: { pinned: true } })).ok()).toBeTruthy();
       expect((await secondMember.patch(`/api/bookmarks/${bookmark.id}`, { data: { pinned: false, title: 'Not allowed' } })).status()).toBe(403);
 
-      await updateDefaultPermissions(page, false, true);
+      await updateLevelZeroPermissions(page, false, true);
       const pinOnly: Bootstrap = await (await secondMember.get('/api/bootstrap')).json();
       expect(pinOnly.user).toMatchObject({ canAddBookmarks: false, canPinBookmarks: true });
       await member.reload();
       await member.getByRole('textbox', { name: '搜索书签' }).fill(bookmarkInput.title);
       await expect(member.getByRole('button', { name: '添加书签', exact: true })).toHaveCount(0);
       await expect(member.getByRole('button', { name: `取消置顶 ${bookmarkInput.title}`, exact: true })).toBeVisible();
-      await updateDefaultPermissions(page, false, false);
+      await updateLevelZeroPermissions(page, false, false);
       for (const client of [memberContext.request, secondMember]) {
         expect((await client.post('/api/bookmarks', { data: { ...bookmarkInput, url: `${bookmarkInput.url}-revoked` } })).status()).toBe(403);
         expect((await client.patch(`/api/bookmarks/${bookmark.id}`, { data: { pinned: false } })).status()).toBe(403);
@@ -294,7 +294,7 @@ test.describe('persisted accounts and settings', () => {
       await expect(member.getByRole('button', { name: `取消置顶 ${bookmarkInput.title}`, exact: true })).toHaveCount(0);
       await expect(member.locator('.bookmark-card').getByText(`@${username}`, { exact: true })).toBeVisible();
     } finally {
-      expect((await admin.patch('/api/user-groups/group-user', { data: { permissions: originalPermissions } })).ok()).toBeTruthy();
+      expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: originalPermissions } })).ok()).toBeTruthy();
       await memberContext.close();
       await secondMember.dispose();
     }
@@ -312,7 +312,8 @@ test.describe('persisted accounts and settings', () => {
     const create = page.getByRole('dialog', { name: '创建用户', exact: true });
     await create.getByLabel('用户名', { exact: true }).fill(username);
     await create.getByLabel('初始密码', { exact: true }).fill(password);
-    await expect(create.getByRole('checkbox', { name: /^普通用户/ })).toBeChecked();
+    await expect(create.getByText('新账号自动加入「0 级」等级组。')).toBeVisible();
+    await expect(create.getByRole('checkbox', { checked: true })).toHaveCount(0);
     await create.getByRole('button', { name: '创建账号', exact: true }).click();
     await expect(create).toHaveCount(0);
     const account = accountCard(page, username);
@@ -322,7 +323,7 @@ test.describe('persisted accounts and settings', () => {
     const search = page.getByLabel('搜索用户名', { exact: true });
     const groupFilter = page.getByRole('combobox', { name: '筛选用户组', exact: true });
     await search.fill(username);
-    await groupFilter.selectOption('group-user');
+    await groupFilter.selectOption('group-level-0');
     await expect(page.locator('article.users-account')).toHaveCount(1);
     await groupFilter.selectOption('group-admin');
     await expect(account).toHaveCount(0);

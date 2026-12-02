@@ -1,10 +1,8 @@
 import { useId, useState, type FormEvent } from "react";
 import {
-  ArrowUpRight,
   Check,
   FolderPlus,
   LoaderCircle,
-  LockKeyhole,
   Plus,
   RotateCcw,
   Save,
@@ -16,99 +14,8 @@ import Modal from "./Modal";
 import FolderIconPicker from "./FolderIconPicker";
 import { getFolderIcon } from "./folderIcons";
 import TagEditor, { collectTagNames } from "./TagEditor";
-import type { Bookmark, BookmarkInput, Category, Submission, Tag, User } from "./types";
+import type { Bookmark, BookmarkInput, Category, Submission, Tag } from "./types";
 import "./forms.css";
-
-export function LoginModal({
-  onClose,
-  onLogin,
-}: {
-  onClose: () => void;
-  onLogin: (user: User) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api<{ user: User }>("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          username: fields.get("username"),
-          password: fields.get("password"),
-        }),
-      });
-      onLogin(result.user);
-    } catch (error) {
-      setError(messageOf(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Modal
-      title="欢迎回来"
-      subtitle="登录你的账号，访问收藏馆。"
-      onClose={() => !busy && onClose()}
-    >
-      <form onSubmit={submit}>
-        <div className="modal-body">
-          <div className="modal-symbol">
-            <LockKeyhole size={24} />
-          </div>
-          <label className="form-field">
-            用户名
-            <input
-              data-autofocus
-              name="username"
-              autoComplete="username"
-              required
-              placeholder="输入用户名"
-              maxLength={80}
-            />
-          </label>
-          <label className="form-field">
-            密码
-            <input
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              placeholder="输入密码"
-              maxLength={256}
-            />
-          </label>
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
-            </p>
-          )}
-        </div>
-        <div className="modal-footer">
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={onClose}
-            disabled={busy}
-          >
-            取消
-          </button>
-          <button className="primary-button" disabled={busy}>
-            {busy ? (
-              <LoaderCircle className="spin" size={16} />
-            ) : (
-              <ArrowUpRight size={16} />
-            )}
-            登录
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
 
 export function BookmarkModal({
   kind,

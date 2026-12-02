@@ -46,9 +46,9 @@ function CheckGroups({ groups, selected, onChange, disabled }: {
   groups: AssignableGroup[]; selected: string[]; onChange: (ids: string[]) => void; disabled: boolean;
 }) {
   return <fieldset className="users-form-fieldset" disabled={disabled}>
-    <legend>用户组</legend>
+    <legend>附加用户组</legend>
     <div className="users-choice-grid">
-      {groups.map((group) => <label className="users-choice" key={group.id}>
+      {groups.filter((group) => group.level === undefined).map((group) => <label className="users-choice" key={group.id}>
         <input type="checkbox" checked={selected.includes(group.id)} disabled={!group.assignable}
           onChange={(event) => onChange(event.target.checked ? [...selected, group.id] : selected.filter((id) => id !== group.id))} />
         <span><strong>{group.name}</strong>{group.description && <small>{group.description}</small>}</span>
@@ -79,6 +79,9 @@ function PasswordField({ label, disabled }: { label: string; disabled: boolean }
 
 export function CreateAccountDialog({ groups, onClose, onSaved }: DialogProps & { groups: AssignableGroup[] }) {
   const [selected, setSelected] = useState(() => groups.filter((group) => group.isDefault && group.assignable).map((group) => group.id));
+  const extraPermissions = groupPermissions(groups, selected);
+  const initialLevel = extraPermissions.includes(unlimitedQuotaPermission) ? 4 : 0;
+  const levelGroup = groups.find((group) => group.level === initialLevel);
   const { busy, error, save } = useAccountAction(onSaved);
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -95,9 +98,10 @@ export function CreateAccountDialog({ groups, onClose, onSaved }: DialogProps & 
         <PasswordField label="初始密码" disabled={busy} />
       </div>
       <CheckGroups groups={groups} selected={selected} onChange={setSelected} disabled={busy} />
-      <EffectivePermissions permissions={groupPermissions(groups, selected)} />
+      <p>新账号自动加入「{levelGroup?.name ?? `${initialLevel} 级`}」等级组。</p>
+      <EffectivePermissions permissions={[...new Set([...extraPermissions, ...(levelGroup?.permissions ?? [])])]} />
       {error && <p role="alert" className="form-error">{error}</p>}
-      <FormActions label="创建账号" busy={busy} disabled={!selected.length} onCancel={onClose} />
+      <FormActions label="创建账号" busy={busy} onCancel={onClose} />
     </form>
   </Modal>;
 }
@@ -106,7 +110,8 @@ type AccountAction = "groups" | "password" | "sessions" | "suspend" | "delete";
 
 export function AccountDialog({ user, groups, onClose, onSaved }: DialogProps & { user: ManagedUser; groups: AssignableGroup[] }) {
   const [action, setAction] = useState<AccountAction | null>(null);
-  const [selected, setSelected] = useState(() => (user.groups ?? []).map((group) => group.id));
+  const [selected, setSelected] = useState(() => (user.groups ?? []).filter((group) => group.level === undefined).map((group) => group.id));
+  const levelGroup = user.groups?.find((group) => group.level !== undefined);
   const [confirmation, setConfirmation] = useState("");
   const { busy, error, clearError, save } = useAccountAction(onSaved);
   const path = "/users/" + encodeURIComponent(user.id);
@@ -131,10 +136,17 @@ export function AccountDialog({ user, groups, onClose, onSaved }: DialogProps & 
   }
   let fields: ReactNode;
   switch (action) {
-    case "groups":
+    case "groups": {
+      const extraPermissions = groupPermissions(groups, selected);
+      const selectedLevelGroup = extraPermissions.includes(unlimitedQuotaPermission)
+        ? groups.find((group) => group.level === 4)
+        : levelGroup?.level === 4 ? undefined : levelGroup;
       fields = <><CheckGroups groups={groups} selected={selected} onChange={setSelected} disabled={busy} />
-        <EffectivePermissions permissions={groupPermissions(groups, selected)} /></>;
+        {selectedLevelGroup && <p>等级组「{selectedLevelGroup.name}」随升级自动调整。</p>}
+        {levelGroup?.level === 4 && !selectedLevelGroup && <p>保存后将恢复该账号已取得的等级及其权限。</p>}
+        <EffectivePermissions permissions={[...new Set([...extraPermissions, ...(selectedLevelGroup?.permissions ?? [])])]} /></>;
       break;
+    }
     case "password":
       fields = <><p>重置后，该账号需要使用新密码重新登录。</p><PasswordField label="新密码" disabled={busy} /></>;
       break;
@@ -169,7 +181,7 @@ export function AccountDialog({ user, groups, onClose, onSaved }: DialogProps & 
         {fields}
         {error && <p role="alert" className="form-error">{error}</p>}
         <FormActions label={label} busy={busy} danger={action === "delete" || action === "suspend" && !user.disabledAt}
-          disabled={action === "groups" && !selected.length || action === "delete" && confirmation !== user.username} onCancel={() => changeAction(null)} />
+          disabled={action === "delete" && confirmation !== user.username} onCancel={() => changeAction(null)} />
       </form>}
     </div>
   </Modal>;
@@ -179,9 +191,9 @@ export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProp
   const [permissions, setPermissions] = useState<PermissionKey[]>(group?.permissions ?? []);
   const [defaultGroup, setDefaultGroup] = useState(group?.isDefault ?? false);
   const { busy, error, save } = useAccountAction(onSaved);
-  const system = group?.id === "group-user";
+  const system = group?.isSystem ?? false;
   const visiblePermissions = permissionKeys.filter((permission) => permission !== unlimitedQuotaPermission
-    || currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission));
+    || (group?.level === undefined && (currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission))));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
@@ -208,7 +220,7 @@ export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProp
         </div>
       </fieldset>
       {!system && <label className="users-choice"><input type="checkbox" checked={defaultGroup} disabled={busy}
-        onChange={(event) => setDefaultGroup(event.target.checked)} />新建用户默认加入此组</label>}
+        onChange={(event) => setDefaultGroup(event.target.checked)} />手动创建用户时默认加入此组</label>}
       {error && <p role="alert" className="form-error">{error}</p>}
       <FormActions label={group ? "保存用户组" : "创建用户组"} busy={busy} onCancel={onClose} />
     </form>
