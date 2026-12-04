@@ -276,7 +276,7 @@ test('600 bookmarks use numbered pages and page sizes while filters search the e
   await expect(page.locator('.filter-result')).toHaveText('找到 600 个网站');
   const pagination = page.getByRole('navigation', { name: '书签分页' });
   const pageSize = page.getByRole('combobox', { name: '每页显示' });
-  await expect(pageSize).toHaveValue('50');
+  await expect(pageSize).toHaveText('50 个');
   await expect(page.locator('.bookmark-card')).toHaveCount(50);
   const jump = page.getByLabel('跳转页码', { exact: true });
   await jump.fill('6');
@@ -295,7 +295,8 @@ test('600 bookmarks use numbered pages and page sizes while filters search the e
   await jump.fill('1');
   await page.getByRole('button', { name: '跳转', exact: true }).click();
   await expect(pagination.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page');
-  await pageSize.selectOption('20');
+  await pageSize.click();
+  await page.getByRole('listbox', { name: '每页显示' }).getByRole('option', { name: '20 个', exact: true }).click();
   await expect(page.locator('.bookmark-card')).toHaveCount(20);
   await expect(page.getByRole('button', { name: /再显示/ })).toHaveCount(0);
   await expect(pagination.getByRole('button', { name: '上一页', exact: true })).toBeDisabled();
@@ -304,11 +305,13 @@ test('600 bookmarks use numbered pages and page sizes while filters search the e
   await expect(page.locator('.bookmark-card')).toHaveCount(20);
   await expect(pagination.getByRole('button', { name: '第 2 页', exact: true })).toHaveAttribute('aria-current', 'page');
   expect((await page.locator('.bookmark-card h3').allTextContents()).some(title => firstPageTitles.includes(title))).toBe(false);
-  await pageSize.selectOption('50');
+  await pageSize.click();
+  await page.getByRole('listbox', { name: '每页显示' }).getByRole('option', { name: '50 个', exact: true }).click();
   await expect(page.locator('.bookmark-card')).toHaveCount(50);
   await expect(pagination.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page');
   await pagination.getByRole('button', { name: '下一页', exact: true }).click();
-  await pageSize.selectOption('100');
+  await pageSize.click();
+  await page.getByRole('listbox', { name: '每页显示' }).getByRole('option', { name: '100 个', exact: true }).click();
   await expect(page.locator('.bookmark-card')).toHaveCount(100);
   await expect(pagination.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page');
   await pagination.getByRole('button', { name: '第 6 页', exact: true }).click();

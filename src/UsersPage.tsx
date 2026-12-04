@@ -1,9 +1,11 @@
 import { useEffect, useState, useDeferredValue, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, History, LoaderCircle, Plus, Search, ShieldCheck, UserPlus, Users } from "lucide-react";
 import { api, messageOf } from "./api";
+import ThemeSelect from "./ThemeSelect";
 import { AccountDialog, CreateAccountDialog, DeleteGroupDialog, GroupDialog, formatAccountDate } from "./UserManagementForms";
 import { permissionLabels } from "../shared/permissions";
-import { levelLimits } from "../shared/user-levels";
+import { formatQuota } from "../shared/user-levels";
+import { registrationMethodLabels } from "../shared/registration-methods";
 import type { AssignableGroup, ManagedUser, User, UserGroup } from "./types";
 import "./settings.css";
 import "./user-management.css";
@@ -20,6 +22,16 @@ type Directory = PageResult & {
 };
 type AdminEvent = { id: string; scope: "user" | "group"; action: string; actorName: string; targetName: string; createdAt: string };
 type Activity = PageResult & { events: AdminEvent[] };
+const accountStatuses = [
+  { value: "", label: "全部状态" }, { value: "active", label: "正常" }, { value: "suspended", label: "已停用" },
+];
+const accountSorts = [
+  { value: "name", label: "用户名" }, { value: "recent", label: "最近创建" }, { value: "login", label: "最近登录" },
+];
+const registrationMethods = [
+  { value: "", label: "全部方式" },
+  ...Object.entries(registrationMethodLabels).map(([value, label]) => ({ value, label })),
+];
 
 function useAdminData<T>(path: string, version: number) {
   const [data, setData] = useState<T | null>(null);
@@ -68,11 +80,12 @@ function Accounts({ currentUser, initialGroup, version, onSaved }: {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [group, setGroup] = useState(initialGroup);
+  const [registrationMethod, setRegistrationMethod] = useState("");
   const [sort, setSort] = useState("name");
   const [page, setPage] = useState(1);
   const [dialog, setDialog] = useState<ManagedUser | "create" | null>(null);
   const q = useDeferredValue(search);
-  const params = new URLSearchParams({ q, status, group, sort, page: String(page) });
+  const params = new URLSearchParams({ q, status, group, registrationMethod, sort, page: String(page) });
   const directory = useAdminData<Directory>("/users/directory?" + params.toString(), version);
   const { data } = directory;
   const summary = data?.summary;
@@ -96,32 +109,25 @@ function Accounts({ currentUser, initialGroup, version, onSaved }: {
       </div>
       <div className="users-directory-filters">
         <label className="form-field">搜索用户名
-          <span className="users-search-input"><Search size={15} />
+          <span className="users-search-input"><Search size={15} aria-hidden="true" />
             <input type="search" value={search} maxLength={100} placeholder="输入用户名"
               onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
           </span>
         </label>
-        <label className="form-field">筛选用户组
-          <select value={group} onChange={(event) => { setGroup(event.target.value); setPage(1); }}>
-            <option value="">全部用户组</option>
-            {data?.groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>
-        <label className="form-field">账号状态
-          <select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
-            <option value="">全部状态</option><option value="active">正常</option><option value="suspended">已停用</option>
-          </select>
-        </label>
-        <label className="form-field">排序
-          <select value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}>
-            <option value="name">用户名</option><option value="recent">最近创建</option><option value="login">最近登录</option>
-          </select>
-        </label>
+        <ThemeSelect label="筛选用户组" value={group}
+          options={[{ value: "", label: "全部用户组" }, ...(data?.groups.map((item) => ({ value: item.id, label: item.name })) ?? [])]}
+          onChange={(next) => { setGroup(next); setPage(1); }} />
+        <ThemeSelect label="账号状态" value={status} options={accountStatuses}
+          onChange={(next) => { setStatus(next); setPage(1); }} />
+        <ThemeSelect label="注册方式" value={registrationMethod} options={registrationMethods}
+          onChange={(next) => { setRegistrationMethod(next); setPage(1); }} />
+        <ThemeSelect label="排序" value={sort} options={accountSorts}
+          onChange={(next) => { setSort(next); setPage(1); }} />
       </div>
       <ContentState {...directory} loading={directory.loading && !data}>
         <div aria-busy={directory.loading}>
           {data?.users.length ? <div className="users-directory-list">
-            <div className="users-directory-labels" aria-hidden="true"><span>账号</span><span>用户组</span><span>状态</span><span>最近登录</span><span>操作</span></div>
+            <div className="users-directory-labels" aria-hidden="true"><span>账号</span><span>用户组</span><span>注册方式</span><span>状态</span><span>最近登录</span><span>操作</span></div>
             {data.users.map((user) => <article className="users-account users-directory-row" key={user.id}>
               <div className="settings-user-identity">
                 <span className="settings-user-avatar" aria-hidden="true">{user.isOwner ? <ShieldCheck size={18} /> : Array.from(user.username)[0]?.toUpperCase()}</span>
@@ -133,6 +139,7 @@ function Accounts({ currentUser, initialGroup, version, onSaved }: {
                 {user.isOwner && <span className="settings-badge">初始管理员</span>}
                 {user.groups?.map((entry) => <span className="settings-badge" key={entry.id}>{entry.name}</span>)}
               </div>
+              <span className="users-registration-method">{registrationMethodLabels[user.registrationMethod] ?? registrationMethodLabels.unknown}</span>
               <span className={user.disabledAt ? "users-status suspended" : "users-status"}>{user.disabledAt ? "已停用" : "正常"}</span>
               <span className="users-last-login">{user.lastLoginAt ? formatAccountDate(user.lastLoginAt) : "暂无记录"}</span>
               <button type="button" className="secondary-button users-open-account" onClick={() => setDialog(user)}
@@ -164,7 +171,7 @@ function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: Use
       <ContentState {...groups} loading={groups.loading && !groups.data}>
         <div className="users-group-directory" aria-busy={groups.loading}>
           {groups.data?.groups.map((group) => {
-            const limits = group.level !== undefined && group.level !== 4 ? levelLimits[group.level] : undefined;
+            const limits = group.quotas;
             const canEdit = (!group.isSystem || !!limits) && (group.manageable ??
               (currentUser.isOwner || group.permissions.every((permission) => currentUser.permissions?.includes(permission))));
             return <article className="users-group-entry" key={group.id}>
@@ -172,7 +179,7 @@ function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: Use
                 <h3>{group.name} {group.isSystem && <span className="settings-badge">{group.level === undefined ? "系统" : "自动"}</span>}
                   {group.isDefault && <span className="settings-badge">默认</span>}</h3>
                 {group.description && <p>{group.description}</p>}
-                {limits && <p>每条书签可评论 {limits.comments} 条，个人收藏上限 {limits.favorites.toLocaleString("zh-CN")} 个。</p>}
+                {limits && <p>单条书签评论 {formatQuota(limits.comments, "条")} · 个人收藏 {formatQuota(limits.favorites, "个")} · 累计直接发布 {formatQuota(limits.bookmarks, "个")} · 单条书签标签 {formatQuota(limits.tags, "个")}</p>}
                 {group.permissions.length ? <details className="users-group-permissions">
                   <summary>{group.permissions.length} 项功能权限</summary>
                   <ul>{group.permissions.map((permission) => <li className="settings-badge" key={permission}>{permissionLabels[permission]}</li>)}</ul>

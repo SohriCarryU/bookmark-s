@@ -71,7 +71,7 @@ test('a shared URL restores compound filters, sorting and pagination after refre
   await page.reload();
   await expect(currentPage(page, 2)).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('.bookmark-card h3')).toHaveText(titles);
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('20');
+  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('20 个');
 
   const otherContext = await browser.newContext();
   try {
@@ -82,7 +82,7 @@ test('a shared URL restores compound filters, sorting and pagination after refre
     await other.goto(sharedUrl);
     await expect(currentPage(other, 2)).toHaveAttribute('aria-current', 'page');
     await expect(other.locator('.bookmark-card h3')).toHaveText(titles);
-    await expect(other.getByRole('combobox', { name: '每页显示' })).toHaveValue('20');
+    await expect(other.getByRole('combobox', { name: '每页显示' })).toHaveText('20 个');
   } finally {
     await otherContext.close();
   }
@@ -266,20 +266,30 @@ test('guest, member and private-site deep links cannot expose unauthorized views
 test('page-size preferences survive new visits and history restores the original size', async ({ page, context, baseURL }) => {
   await mockCollection(page, () => collection());
   await page.goto('/');
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('50');
-  await page.getByRole('combobox', { name: '每页显示' }).selectOption('100');
+  const chooser = page.getByRole('combobox', { name: '每页显示' });
+  const options = page.getByRole('listbox', { name: '每页显示' });
+  await expect(chooser).toHaveText('50 个');
+  await chooser.press('ArrowDown');
+  await expect(options.getByRole('option', { name: '50 个', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await chooser.press('ArrowDown');
+  await chooser.press('Escape');
+  await expect(options).toHaveCount(0);
+  await expect(chooser).toHaveText('50 个');
+  await chooser.press('End');
+  await chooser.press('Enter');
+  await expect(chooser).toHaveText('100 个');
   await expect(page.locator('.bookmark-card')).toHaveCount(100);
   await expect.poll(() => page.evaluate(key => localStorage.getItem(key), pageSizeKey)).toBe('100');
   await page.goBack();
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('50');
+  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('50 个');
   await page.goForward();
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('100');
+  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('100 个');
   const nextVisit = await context.newPage();
   await mockCollection(nextVisit, () => collection());
   await nextVisit.goto(baseURL!);
-  await expect(nextVisit.getByRole('combobox', { name: '每页显示' })).toHaveValue('100');
+  await expect(nextVisit.getByRole('combobox', { name: '每页显示' })).toHaveText('100 个');
   await nextVisit.goto(`${baseURL}/?pageSize=20`);
-  await expect(nextVisit.getByRole('combobox', { name: '每页显示' })).toHaveValue('20');
+  await expect(nextVisit.getByRole('combobox', { name: '每页显示' })).toHaveText('20 个');
 });
 
 test('unavailable local storage does not break direct links, changing page size or refresh', async ({ page }) => {
@@ -290,10 +300,11 @@ test('unavailable local storage does not break direct links, changing page size 
   });
   await mockCollection(page, () => collection());
   await page.goto('/');
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('50');
-  await page.getByRole('combobox', { name: '每页显示' }).selectOption('100');
+  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('50 个');
+  await page.getByRole('combobox', { name: '每页显示' }).click();
+  await page.getByRole('listbox', { name: '每页显示' }).getByRole('option', { name: '100 个', exact: true }).click();
   await page.reload();
-  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('100');
+  await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('100 个');
   await page.goto('/?pageSize=20&page=2');
   await expect(currentPage(page, 2)).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('.bookmark-card')).toHaveCount(20);

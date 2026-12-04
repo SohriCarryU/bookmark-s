@@ -2,11 +2,13 @@ import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createApp } from './app.js'
 import { createSqliteDatabase } from './sqlite.js'
-import { externalLoginStartPath, linuxDoCallbackPath } from '../shared/linuxdo-login.js'
+import { externalLoginStartPath, linuxDoCallbackPath, linuxDoRegistrationPath } from '../shared/linuxdo-login.js'
 
 const origin = 'https://bookmarks.example.com'
 const startPath = `${externalLoginStartPath}?provider=linuxdo`
 const authConfig = { adminUsername: 'admin', adminPassword: 'local-admin-test-password', sessionSecret: 'linuxdo-test-secret-at-least-32-characters' }
+const registryCookie = '__Host-bookmark_s_linuxdo_register'
+const accountPassword = 'new-site-password-for-fixture'
 
 function cookie(response: Response, name: string) {
   return response.headers.getSetCookie().find(value => value.startsWith(`${name}=`))?.split(';', 1)[0]
@@ -67,7 +69,24 @@ function setup(t: TestContext) {
     assert.equal(response.status, 200)
     return cookie(response, 'bookmark_s_session')!
   }
-  return { db, begin, callback, request, loginOwner, calls: () => upstreamCalls, failUpstream: () => { unavailable = true }, changeProfile: (value: typeof profile) => { profile = value } }
+  async function complete(authorization: Response, body: object = { password: accountPassword }, extraHeaders: HeadersInit = {}) {
+    const headers = new Headers(extraHeaders)
+    headers.set('Content-Type', 'application/json')
+    const ticket = cookie(authorization, registryCookie)
+    if (ticket) headers.set('Cookie', ticket)
+    const state = ticket ? await (await request('/api/bootstrap', { headers: { Cookie: ticket } })).json() : undefined
+    return request(linuxDoRegistrationPath, { method: 'POST', headers,
+      body: JSON.stringify({ registrationId: state?.linuxDoRegistration?.id, ...body }) })
+  }
+  async function register() {
+    const authorization = await callback(await begin())
+    assert.equal(authorization.headers.get('Location'), '/?linuxdo=register')
+    const response = await complete(authorization)
+    assert.equal(response.status, 201)
+    return response
+  }
+  return { db, begin, callback, complete, register, request, loginOwner, calls: () => upstreamCalls,
+    failUpstream: () => { unavailable = true }, changeProfile: (value: typeof profile) => { profile = value } }
 }
 
 test('Linux DO advertises only with a configured client and HTTPS or loopback origin', async t => {
@@ -82,7 +101,7 @@ test('Linux DO advertises only with a configured client and HTTPS or loopback or
 })
 
 test('Linux DO uses single-use browser-bound state and provisions a level-zero account with the forum username', async t => {
-  const { db, request, begin, callback, calls, changeProfile } = setup(t)
+  const { db, request, begin, callback, complete, calls, changeProfile, loginOwner } = setup(t)
   const bootstrap = await request('/api/bootstrap')
   assert.deepEqual((await bootstrap.json()).loginProviders, [{ id: 'linuxdo', name: 'Linux DO' }])
   assert.equal((await request(startPath, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403)
@@ -92,19 +111,46 @@ test('Linux DO uses single-use browser-bound state and provisions a level-zero a
   assert.equal(calls(), 0)
   const result = await callback(first)
   assert.equal(result.status, 303)
-  assert.equal(result.headers.get('Location'), '/?linuxdo=success&loginBookmark=github')
-  const session = cookie(result, 'bookmark_s_session')!
+  assert.equal(result.headers.get('Location'), '/?linuxdo=register&loginBookmark=github')
+  assert.equal(cookie(result, 'bookmark_s_session'), undefined)
+  assert.equal(await db.get('SELECT id FROM users'), undefined)
+  const ticket = cookie(result, registryCookie)!
+  assert.ok(ticket)
+  assert.ok(result.headers.getSetCookie().some(value => value.startsWith(ticket) && /; HttpOnly/.test(value) && /; Secure/.test(value)))
+  assert.equal((await (await request('/api/bootstrap')).json()).linuxDoRegistration, undefined)
+  const pending = await (await request('/api/bootstrap', { headers: { Cookie: ticket } })).json()
+  assert.match(pending.linuxDoRegistration.id, /^[A-Za-z0-9_-]{43}$/)
+  assert.deepEqual(pending.linuxDoRegistration, { id: pending.linuxDoRegistration.id, username: 'Reno_Dev', bookmarkId: 'github' })
+  assert.equal(pending.user, null)
+  assert.equal((await complete(result, { username: 'someone-else', password: accountPassword })).status, 400)
+  assert.equal((await complete(result, { password: 'short' })).status, 400)
+  assert.equal((await complete(result, { password: accountPassword }, { Origin: 'https://other.invalid' })).status, 403)
+  const completed = await complete(result)
+  assert.equal(completed.status, 201)
+  const session = cookie(completed, 'bookmark_s_session')!
   assert.ok(session)
+  assert.equal((await complete(result)).status, 401)
   assert.equal((await callback(first)).headers.get('Location'), '/?linuxdo=expired')
   assert.equal(calls(), 2)
   const { user, levelProgress } = await (await request('/api/bootstrap', { headers: { Cookie: session } })).json()
   assert.equal(user.username, 'Reno_Dev')
   assert.equal(user.role, 'user')
   assert.equal(user.isOwner, false)
+  assert.equal(user.registrationMethod, undefined)
   assert.deepEqual(user.groups.map((group: { id: string }) => group.id), ['group-level-0'])
   assert.equal(levelProgress.level, 0)
-  const record = await db.get<{ identity: string; password: string }>('SELECT linuxdo_id AS identity, password_hash AS password FROM users WHERE id = ?', [user.id])
-  assert.deepEqual({ ...record }, { identity: '4987', password: '' })
+  const record = await db.get<{ identity: string; password: string; method: string }>(
+    'SELECT linuxdo_id AS identity,password_hash AS password,registration_method AS method FROM users WHERE id = ?', [user.id],
+  )
+  assert.equal(record?.identity, '4987')
+  assert.equal(record?.method, 'linuxdo')
+  assert.match(record?.password ?? '', /^pbkdf2-sha256\$/)
+  const passwordLogin = await request('/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'reno_dev', password: accountPassword }),
+  })
+  assert.equal(passwordLogin.status, 200)
+  assert.equal((await passwordLogin.json()).user.id, user.id)
   changeProfile({ id: '4987', username: 'renamed', active: true })
   const again = await callback(await begin())
   const next = cookie(again, 'bookmark_s_session')!
@@ -112,11 +158,19 @@ test('Linux DO uses single-use browser-bound state and provisions a level-zero a
   assert.equal(nextUser.id, user.id)
   assert.equal(nextUser.username, user.username)
   assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM users'))?.count, 1)
+  const owner = await loginOwner()
+  const directory = await request('/api/users/directory?registrationMethod=linuxdo', { headers: { Cookie: owner } })
+  assert.equal(directory.status, 200)
+  const filtered = await directory.json()
+  assert.equal(filtered.total, 1)
+  assert.equal(filtered.users[0].id, user.id)
+  assert.equal(filtered.users[0].registrationMethod, 'linuxdo')
+  assert.equal(filtered.users[0].linuxdo_id, undefined)
 })
 
 test('Linux DO allows existing users in private mode and denies new, disabled and inactive accounts', async t => {
-  const { db, request, begin, callback, changeProfile } = setup(t)
-  await callback(await begin())
+  const { db, request, begin, callback, register, changeProfile } = setup(t)
+  await register()
   await db.run("UPDATE settings SET value = 'private' WHERE key = 'site_mode'")
   const guest = await (await request('/api/bootstrap')).json()
   assert.equal(guest.canViewContent, false)
@@ -134,17 +188,33 @@ test('Linux DO allows existing users in private mode and denies new, disabled an
 })
 
 test('concurrent Linux DO signups for one identity establish one account and one group membership', async t => {
-  const { db, begin, callback, changeProfile } = setup(t)
+  const { db, begin, callback, complete, changeProfile } = setup(t)
   changeProfile({ id: 4989, username: 'ordinary-member', active: true })
   const flows = await Promise.all([begin(), begin()])
-  for (const result of await Promise.all(flows.map(flow => callback(flow)))) {
-    assert.equal(result.headers.get('Location'), '/?linuxdo=success')
-    assert.ok(cookie(result, 'bookmark_s_session'))
+  const authorized = await Promise.all(flows.map(flow => callback(flow)))
+  for (const result of authorized) {
+    assert.equal(result.headers.get('Location'), '/?linuxdo=register')
+    assert.equal(cookie(result, 'bookmark_s_session'), undefined)
   }
+  const finished = await Promise.all([complete(authorized[0]), complete(authorized[0]), complete(authorized[1])])
+  assert.deepEqual(finished.map(response => response.status).sort(), [201, 401, 401])
+  assert.equal(finished.filter(response => cookie(response, 'bookmark_s_session')).length, 1)
   const stored = await db.all<{ username: string; linuxdo_id: string }>('SELECT username,linuxdo_id FROM users')
   assert.deepEqual(stored.map(record => ({ ...record })), [{ username: 'ordinary-member', linuxdo_id: '4989' }])
   assert.equal((await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM effective_user_group_members WHERE group_id = 'group-level-0'"))?.count, 1)
   assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM user_group_members'))?.count, 0)
+})
+
+test('a stale Linux DO form cannot configure another identity authorized in the same browser', async t => {
+  const { db, begin, callback, complete, request, changeProfile } = setup(t)
+  const first = await callback(await begin())
+  const state = await (await request('/api/bootstrap', { headers: { Cookie: cookie(first, registryCookie)! } })).json()
+  changeProfile({ id: 4989, username: 'other-reader', active: true })
+  const next = await callback(await begin())
+  assert.equal((await complete(next, { registrationId: state.linuxDoRegistration.id, password: accountPassword })).status, 409)
+  assert.equal(await db.get('SELECT id FROM users'), undefined)
+  assert.equal((await complete(next)).status, 201)
+  assert.deepEqual({ ...await db.get<{ username: string }>('SELECT username FROM users') }, { username: 'other-reader' })
 })
 
 test('Linux DO cancellation, expiry and upstream failures return safe retry results', async t => {
@@ -186,7 +256,7 @@ test('Linux DO needs a usable forum username to register a new account', async t
 })
 
 test('only site settings managers can independently control Linux DO login and registration', async t => {
-  const { begin, callback, request, loginOwner, calls, changeProfile } = setup(t)
+  const { begin, callback, register, request, loginOwner, calls, changeProfile } = setup(t)
   const owner = await loginOwner()
   const settingsPath = '/api/settings/auth'
   const patch = (body: object, actor?: string) => request(settingsPath, {
@@ -195,7 +265,7 @@ test('only site settings managers can independently control Linux DO login and r
   assert.equal((await patch({ signupEnabled: false })).status, 401)
   assert.equal((await patch({ signupEnabled: '0' }, owner)).status, 400)
   assert.equal((await patch({ configured: false }, owner)).status, 400)
-  const existing = await callback(await begin())
+  const existing = await register()
   const member = cookie(existing, 'bookmark_s_session')!
   assert.ok(member)
   assert.equal((await patch({ signupEnabled: false }, member)).status, 403)
@@ -217,43 +287,79 @@ test('only site settings managers can independently control Linux DO login and r
   assert.equal((await callback(pending)).headers.get('Location'), '/?linuxdo=unavailable&loginBookmark=github')
   assert.equal(calls(), before)
   assert.equal((await patch({ loginEnabled: true }, owner)).status, 200)
-  assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=success')
+  assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=register')
 })
 
-test('public registration lock overrides Linux DO signup and preserves existing logins and managed accounts', async t => {
-  const { begin, callback, request, loginOwner, changeProfile } = setup(t)
+test('direct and Linux DO registration switches apply independently, including to pending authorizations', async t => {
+  const { db, begin, callback, complete, register, request, loginOwner, changeProfile } = setup(t)
   const owner = await loginOwner()
-  const patch = (body: object, actor?: string) => request('/api/settings', {
+  const patch = (path: string, body: object, actor?: string) => request(path, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json', ...(actor ? { Cookie: actor } : {}) }, body: JSON.stringify(body),
   })
-  const existing = await callback(await begin())
+  const settings = '/api/settings'
+  const authSettings = '/api/settings/auth'
+  const existing = await register()
   const user = cookie(existing, 'bookmark_s_session')!
   assert.ok(user)
-  assert.equal((await patch({ registrationDisabled: true })).status, 401)
-  assert.equal((await patch({ registrationDisabled: true }, user)).status, 403)
-  assert.equal((await patch({ registrationDisabled: 'true' }, owner)).status, 400)
-
-  const pending = await begin()
-  const closed = await patch({ registrationDisabled: true }, owner)
-  assert.deepEqual(await closed.json(), { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: true })
+  assert.equal((await patch(settings, { registrationDisabled: false })).status, 401)
+  assert.equal((await patch(settings, { registrationDisabled: false }, user)).status, 403)
   const guest = await (await request('/api/bootstrap')).json()
-  assert.equal(guest.canViewContent, true)
+  assert.equal(guest.registrationDisabled, true)
   assert.equal(guest.loginProviders[0].id, 'linuxdo')
-  assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=success')
 
   changeProfile({ id: 4988, username: 'new-member', active: true })
-  const rejected = await callback(pending)
-  assert.equal(rejected.headers.get('Location'), '/?linuxdo=signup-closed')
-  assert.equal(cookie(rejected, 'bookmark_s_session'), undefined)
-  const managed = await request('/api/users', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: owner },
-    body: JSON.stringify({ username: 'managed-user', password: 'a-fixture-user-password' }),
-  })
-  assert.equal(managed.status, 201)
-
-  assert.equal((await patch({ siteMode: 'private' }, owner)).status, 200)
-  assert.equal((await (await patch({ siteMode: 'public' }, owner)).json()).registrationDisabled, true)
+  const pending = await callback(await begin())
+  assert.equal(pending.headers.get('Location'), '/?linuxdo=register')
+  assert.equal((await patch(authSettings, { signupEnabled: false }, owner)).status, 200)
+  assert.equal((await complete(pending)).status, 403)
   assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=signup-closed')
-  assert.equal((await patch({ registrationDisabled: false }, owner)).status, 200)
-  assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=success')
+  assert.equal((await patch(authSettings, { signupEnabled: true }, owner)).status, 200)
+  assert.equal((await complete(pending)).status, 401)
+
+  const beforePrivate = await callback(await begin())
+  assert.equal(beforePrivate.headers.get('Location'), '/?linuxdo=register')
+  assert.equal((await patch(settings, { siteMode: 'private' }, owner)).status, 200)
+  assert.equal((await complete(beforePrivate)).status, 403)
+  assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=signup-closed')
+  assert.equal((await patch(settings, { siteMode: 'public' }, owner)).status, 200)
+  assert.equal((await complete(beforePrivate)).status, 401)
+  const after = await callback(await begin())
+  assert.equal(after.headers.get('Location'), '/?linuxdo=register')
+  await db.run('UPDATE linuxdo_registration_states SET expires_at = 0')
+  assert.equal((await complete(after)).status, 401)
+  assert.equal((await complete(new Response())).status, 401)
+  await register()
+})
+
+test('direct registration is opt-in and admits one unprivileged account per normalized username', async t => {
+  const { db, request, loginOwner, begin, callback } = setup(t)
+  const owner = await loginOwner()
+  const signup = (body: object, headers: HeadersInit = {}) => request('/api/auth/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+  })
+  const payload = { username: 'New_Reader', password: accountPassword }
+  const settings = (body: object) => request('/api/settings', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: owner }, body: JSON.stringify(body),
+  })
+  assert.equal((await signup(payload)).status, 403)
+  assert.equal((await settings({ registrationDisabled: false })).status, 200)
+  assert.equal((await signup(payload, { Origin: 'https://other.invalid' })).status, 403)
+  assert.equal((await signup({ ...payload, role: 'admin', groupIds: ['group-admin'] })).status, 400)
+  assert.equal((await signup({ ...payload, username: 'ＡＤＭＩＮ' })).status, 409)
+  const pending = await callback(await begin())
+  assert.equal(pending.headers.get('Location'), '/?linuxdo=register')
+  assert.equal((await signup({ ...payload, username: 'reno_dev' })).status, 409)
+  const results = await Promise.all([signup(payload), signup({ ...payload, username: 'new_reader' })])
+  assert.deepEqual(results.map(response => response.status).sort(), [201, 409])
+  const accepted = results.find(response => response.status === 201)!
+  assert.ok(cookie(accepted, 'bookmark_s_session'))
+  const { user } = await accepted.json()
+  assert.equal(user.role, 'user')
+  assert.deepEqual(user.groups.map((group: { id: string }) => group.id), ['group-level-0'])
+  assert.deepEqual({ ...(await db.get<{ method: string }>('SELECT registration_method AS method FROM users WHERE id = ?', [user.id])) }, { method: 'direct' })
+  assert.equal((await signup({ ...payload, username: 'rate-limited' })).status, 429)
+  assert.equal((await settings({ siteMode: 'private' })).status, 200)
+  assert.equal((await signup({ ...payload, username: 'private' })).status, 403)
+  assert.equal((await settings({ siteMode: 'public', registrationDisabled: true })).status, 200)
+  assert.equal((await signup({ ...payload, username: 'closed' })).status, 403)
 })

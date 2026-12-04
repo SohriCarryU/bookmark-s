@@ -15,11 +15,12 @@ export type NavigationState = {
 };
 
 const pageSizeKey = "bookmark-s:page-size";
+export const pageSizes = ["20", "50", "100"];
 const views: NavigationState["view"][] = ["bookmarks", "settings", "users", "personalization", "operations", "levels"];
 const parameters = ["view", "folder", "q", "tag", "match", "untagged", "sort", "page", "pageSize"];
 
 function validPageSize(value: string | null) {
-  return value !== null && ["20", "50", "100"].includes(value);
+  return value !== null && pageSizes.includes(value);
 }
 
 function preferredPageSize() {

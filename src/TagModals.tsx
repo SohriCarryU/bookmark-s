@@ -17,12 +17,14 @@ import type { TagCount } from "./types";
 export function BatchTagsModal({
   bookmarkIds,
   mode,
+  bookmarkTagLimit,
   tags,
   onClose,
   onSaved,
 }: {
   bookmarkIds: string[];
   mode: "add" | "remove";
+  bookmarkTagLimit: number;
   tags: TagCount[];
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -67,7 +69,7 @@ export function BatchTagsModal({
           />
           <p className="form-note">
             {mode === "add"
-              ? "保留原有标签；重复标签会自动跳过。单个书签最多 12 个标签。"
+              ? `保留原有标签，重复标签会自动跳过。添加后每条书签最多可有 ${bookmarkTagLimit} 个标签。`
               : "只移除所选标签，其他标签和书签都会保留。"}
           </p>
           {error && (

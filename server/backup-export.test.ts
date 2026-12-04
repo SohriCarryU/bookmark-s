@@ -116,6 +116,8 @@ test('excludes both storage providers and platform internals while preserving Wr
     ...['webdav_url', 'webdav_password', 'webdav_lock', 'webdav_last_result', 'webdav_schedule', 'WebDAV_Secret'].map(key => ({ sql: 'INSERT INTO settings (key,value) VALUES (?,?)', params: [key, `sensitive-${key}`] })),
     ...['s3_config', 's3_state', 's3_schedule', 's3_lock', 'S3_Secret'].map(key => ({ sql: 'INSERT INTO settings (key,value) VALUES (?,?)', params: [key, `sensitive-${key}`] })),
     { sql: "INSERT INTO settings (key,value) VALUES ('webdavXunrelated','keep me'), ('s3Xunrelated','also keep me'), ('site_title','我的导航')" },
+    { sql: "INSERT INTO linuxdo_login_states (fingerprint,expires_at) VALUES ('sensitive-login-state',9999999999999)" },
+    { sql: "INSERT INTO linuxdo_registration_states (fingerprint,linuxdo_id,username,username_key,expires_at) VALUES ('sensitive-registration-state','9','Pending','pending',9999999999999)" },
     { sql: 'CREATE TABLE _cf_METADATA (id TEXT PRIMARY KEY, value TEXT)' },
     { sql: "INSERT INTO _cf_METADATA VALUES ('private','cloudflare-private-data')" },
     { sql: 'CREATE INDEX cf_internal_index ON _cf_METADATA(value)' },
@@ -133,6 +135,8 @@ test('excludes both storage providers and platform internals while preserving Wr
   assert.equal(restored.prepare("SELECT value FROM settings WHERE key = 'site_title'").get()!.value, '我的导航')
   assert.equal(restored.prepare("SELECT COUNT(*) AS n FROM settings WHERE substr(lower(key),1,7) = 'webdav_'").get()!.n, 0)
   assert.equal(restored.prepare("SELECT COUNT(*) AS n FROM settings WHERE substr(lower(key),1,3) = 's3_'").get()!.n, 0)
+  assert.equal(restored.prepare('SELECT COUNT(*) AS n FROM linuxdo_login_states').get()!.n, 0)
+  assert.equal(restored.prepare('SELECT COUNT(*) AS n FROM linuxdo_registration_states').get()!.n, 0)
   assert.deepEqual(restored.prepare('SELECT * FROM d1_migrations ORDER BY id').all(), await source.all('SELECT * FROM d1_migrations ORDER BY id'))
   assert.equal(restored.prepare('SELECT COUNT(*) AS n FROM d1_migrations').get()!.n, 9)
   restored.prepare("INSERT INTO d1_migrations (name) VALUES ('0010_next_feature.sql')").run()

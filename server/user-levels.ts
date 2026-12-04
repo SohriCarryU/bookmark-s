@@ -1,5 +1,5 @@
 import type { Database, Statement } from './db.js'
-import { levelLimits, type EarnedLevel, type LevelProgress } from '../shared/user-levels.js'
+import type { EarnedLevel, GroupQuotas, LevelProgress, QuotaKey } from '../shared/user-levels.js'
 
 export function recordEarnedLevel(userIdSql: string, params: unknown[]): Statement {
   return {
@@ -10,10 +10,17 @@ export function recordEarnedLevel(userIdSql: string, params: unknown[]): Stateme
   }
 }
 
-// Bind the account ID to the single parameter in this expression.
-export function levelLimitSql(kind: keyof (typeof levelLimits)[number]) {
-  const levels = levelLimits.map((limits, level) => `WHEN ${level} THEN ${limits[kind]}`).join(' ')
-  return `CASE (SELECT level FROM user_levels WHERE user_id = ?) ${levels} ELSE ${levelLimits[0][kind]} END`
+export const quotaColumns = { bookmarks: 'bookmark_limit', comments: 'comment_limit', favorites: 'favorite_limit', tags: 'tag_limit' } as const
+export const directPublishesSql = "SELECT COUNT(*) FROM operations WHERE action = 'create' AND actor_id = ?"
+
+export function levelLimitSql(kind: QuotaKey) {
+  return `(SELECT ${quotaColumns[kind]} FROM user_groups WHERE id = 'group-level-' ||
+    COALESCE((SELECT level FROM user_levels WHERE user_id = ?),0))`
+}
+
+export function getLevelQuotas(db: Database) {
+  return db.all<GroupQuotas>(`SELECT bookmark_limit AS bookmarks,comment_limit AS comments,favorite_limit AS favorites,tag_limit AS tags
+    FROM user_groups WHERE id IN ('group-level-0','group-level-1','group-level-2','group-level-3') ORDER BY id`)
 }
 
 export async function getLevelProgress(db: Database, id: string): Promise<(Omit<LevelProgress, 'level'> & { level: EarnedLevel }) | undefined> {
@@ -25,10 +32,9 @@ export async function getLevelProgress(db: Database, id: string): Promise<(Omit<
 }
 
 export async function getCommentQuota(db: Database, userId: string, bookmarkId: string, unlimited: boolean) {
-  const row = await db.get<{ level: EarnedLevel; used: number }>(`
-    SELECT COALESCE(earned.level,0) AS level,
+  const row = await db.get<{ limit: number | null; used: number }>(`
+    SELECT ${levelLimitSql('comments')} AS "limit",
       (SELECT COUNT(*) FROM bookmark_comments WHERE author_id = account.id AND bookmark_id = ?) AS used
-    FROM (SELECT id FROM users WHERE id = ? UNION ALL SELECT 'owner' WHERE ? = 'owner') AS account
-    LEFT JOIN user_levels AS earned ON earned.user_id = account.id`, [bookmarkId, userId, userId])
-  return row ? { used: row.used, limit: unlimited ? null : levelLimits[row.level].comments } : undefined
+    FROM (SELECT id FROM users WHERE id = ? UNION ALL SELECT 'owner' WHERE ? = 'owner') AS account`, [userId, bookmarkId, userId, userId])
+  return row ? { used: row.used, limit: unlimited ? null : row.limit } : undefined
 }

@@ -135,7 +135,7 @@ test('user-group permissions apply to existing sessions and ignore old per-user 
   const cookies = [await login(first.username, password), await login(second.username, password)]
   // Old installations may still contain individual grants; these must not affect capabilities.
   await db.run('UPDATE users SET can_add_bookmarks = 1 WHERE id = ?', [first.id])
-  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
+  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: true }
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), defaults)
   for (const permissions of [[], ['add_bookmarks'], ['pin_category_bookmarks'], ['pin_all_bookmarks'], ['add_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'], []]) {
     await setGroupPermissions(db, permissions)
@@ -176,7 +176,7 @@ test('settings partially update atomically and pin-only users cannot change any 
   assert.equal(reader.canPinAllBookmarks, false)
   assert.equal(reader.canAddBookmarks, false)
   const cookie = await login(reader.username, password)
-  const settings = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
+  const settings = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: true }
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), settings)
   for (const changes of [{}, { unknown: true }, { allowUserAddBookmarks: 'true' }, { allowUserPinCategoryBookmarks: 1 }, { allowUserPinAllBookmarks: 'no' }, { siteMode: 'invalid' }, { allowUserPinCategoryBookmarks: false, cacheSiteIcons: null }]) {
     assert.equal((await request('/api/settings', 'PATCH', changes, owner)).status, 400)
@@ -203,7 +203,7 @@ test('server icon caching defaults on and only administrators can change it with
   const { db, request, login, createUser } = setup()
   t.after(() => db.close())
   const owner = await login()
-  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: false }
+  const defaults = { siteMode: 'public', cacheSiteIcons: true, registrationDisabled: true }
   assert.equal(await db.get("SELECT value FROM settings WHERE key = 'cache_site_icons'"), undefined)
   assert.equal((await (await request('/api/bootstrap')).json()).cacheSiteIcons, true)
   assert.deepEqual(await (await request('/api/settings', 'GET', undefined, owner)).json(), defaults)
@@ -306,7 +306,7 @@ test('private mode returns an empty anonymous bootstrap and blocks every content
   assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'secret' }, owner)).status, 400)
   assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private' }, owner)).status, 200)
   assert.deepEqual(await (await request('/api/bootstrap')).json(), {
-    siteMode: 'private', cacheSiteIcons: true, registrationDisabled: false, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
+    siteMode: 'private', cacheSiteIcons: true, registrationDisabled: true, canViewContent: false, user: null, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
     stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
   })
   for (const [path, method, body] of [
@@ -380,7 +380,13 @@ test('directory filters and paginates accounts, and lifecycle actions preserve u
   assert.ok(firstList.users[0].createdAt)
   assert.ok(firstList.users[0].lastLoginAt)
   assert.equal(firstList.users[0].manageable, true)
+  assert.equal(firstList.users[0].registrationMethod, 'admin')
+  assert.equal((await state('q=lifecycle&group=group-level-0&status=active&registrationMethod=admin')).total, 1)
+  assert.equal((await state('q=lifecycle&registrationMethod=linuxdo')).total, 0)
+  assert.deepEqual((await state('registrationMethod=builtin')).users.map((user: { id: string }) => user.id), ['owner'])
+  assert.equal((await state('registrationMethod=direct')).total, 0)
   assert.equal(firstList.users[0].passwordHash, undefined)
+  assert.equal((await request('/api/users/directory?registrationMethod=invalid', 'GET', undefined, owner)).status, 400)
   assert.equal((await request('/api/users/directory?page=-1', 'GET', undefined, owner)).status, 400)
   assert.equal((await request('/api/users/directory', 'GET', undefined, firstSession)).status, 403)
 
@@ -611,7 +617,7 @@ test('legacy account and bookmark data survives removal of the regular user grou
   old.exec("UPDATE settings SET value = 'private' WHERE key = 'site_mode'")
   old.exec("INSERT INTO settings (key,value) VALUES ('allow_user_add_bookmarks','1'),('allow_user_pin_bookmarks','1')")
   old.exec("UPDATE bookmarks SET created_by = 'Legacy', clicks = 8899 WHERE id = 'github'")
-  const originalUsers = old.prepare('SELECT *,NULL AS disabled_at,NULL AS last_login_at,NULL AS linuxdo_id FROM users ORDER BY id').all()
+  const originalUsers = old.prepare("SELECT *,NULL AS disabled_at,NULL AS last_login_at,NULL AS linuxdo_id,'unknown' AS registration_method FROM users ORDER BY id").all()
   const originalBookmarks = old.prepare('SELECT *,NULL AS icon_url FROM bookmarks ORDER BY id').all()
   old.close()
   let db = createSqliteDatabase(filename)
@@ -631,4 +637,192 @@ test('legacy account and bookmark data survives removal of the regular user grou
     db.close()
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test('registration method migration distinguishes Linux DO and confirmed admin creations from uncertain history', t => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  for (const migration of ['0001_initial.sql', '0003_accounts.sql', '0016_account_management.sql', '0019_linuxdo_login.sql']) {
+    db.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'))
+  }
+  db.exec(`
+    INSERT INTO users (id,username,username_key,password_hash,created_at,linuxdo_id) VALUES
+      ('linux','LinuxUser','linuxuser','','2026-01-03T08:00:00.000Z','forum-id'),
+      ('managed','Managed','managed','legacy-hash','2026-01-03T08:00:00.000Z',NULL),
+      ('reused','Reused','reused','legacy-hash','2026-01-03T08:00:01.000Z',NULL),
+      ('unrecorded','Unrecorded','unrecorded','legacy-hash','2026-01-03T08:00:00.000Z',NULL);
+    INSERT INTO account_admin_events (id,scope,action,actor_name,target_name,created_at) VALUES
+      ('create-managed','user','create','owner','Managed','2026-01-03T08:00:00.005Z'),
+      ('create-old-user','user','create','owner','Reused','2026-01-03T08:00:00.500Z'),
+      ('change-linux','user','password_reset','owner','LinuxUser','2026-01-03T08:00:00.400Z');
+  `)
+  db.exec(readFileSync(new URL('../migrations/0026_user_registration_method.sql', import.meta.url), 'utf8'))
+  const rows = db.prepare('SELECT id,registration_method FROM users ORDER BY id').all()
+  assert.deepEqual(rows.map(row => [row.id, row.registration_method]), [
+    ['linux', 'linuxdo'], ['managed', 'admin'], ['reused', 'unknown'], ['unrecorded', 'unknown'],
+  ])
+})
+
+test('bookmark field and tag permissions authorize only the selected operations', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const reader = await createUser(owner)
+  const member = await login(reader.username, password)
+  const groupPath = '/api/user-groups/group-level-0'
+  const edit = (body: object) => request('/api/bookmarks/github', 'PATCH', body, member)
+  const batch = (mode: string, tags: string[]) => request('/api/bookmarks/batch-tags', 'POST', { mode, tags, bookmarkIds: ['github'] }, member)
+  assert.equal((await request(groupPath, 'PATCH', { permissions: ['edit_bookmark_title', 'add_bookmark_tags'] }, owner)).status, 200)
+  const renamed = await edit({ title: 'Renamed' })
+  assert.equal(renamed.status, 200)
+  const originalTags: string[] = (await renamed.json()).bookmark.tags.map((tag: { name: string }) => tag.name)
+  for (const body of [
+    { title: 'Rejected', description: 'Forbidden' }, { url: 'https://other.example' },
+    { categoryIds: ['explore'] }, { iconUrl: 'https://other.example/icon.png' },
+    { removeTags: ['开源'] }, { tags: ['Replacement'] }, { pinned: true, title: 'Forbidden' },
+  ]) assert.equal((await edit(body)).status, 403)
+  const edits = await Promise.all([edit({ addTags: ['First'] }), edit({ addTags: ['Second'] })])
+  assert.deepEqual(edits.map(response => response.status), [200, 200])
+  assert.equal((await batch('add', ['Batch'])).status, 200)
+  assert.equal((await batch('remove', ['First'])).status, 403)
+  assert.equal((await request('/api/operations/some-id/revert', 'POST', {}, member)).status, 403)
+  assert.equal((await request('/api/tags', 'POST', { name: 'Global management' }, member)).status, 403)
+
+  assert.equal((await request(groupPath, 'PATCH', { permissions: ['remove_bookmark_tags', 'edit_bookmark_description'] }, owner)).status, 200)
+  assert.equal((await edit({ addTags: ['Unauthorized'] })).status, 403)
+  assert.equal((await batch('add', ['Unauthorized'])).status, 403)
+  assert.equal((await edit({ tags: [...originalTags, 'First', 'Second', 'Batch', 'Unauthorized'] })).status, 403)
+  assert.equal((await batch('remove', ['Batch'])).status, 200)
+  const response = await edit({ description: 'New description', removeTags: ['FIRST'] })
+  assert.equal(response.status, 200)
+  const { bookmark } = await response.json()
+  assert.equal(bookmark.title, 'Renamed')
+  assert.equal(bookmark.description, 'New description')
+  assert.deepEqual(bookmark.tags.map((tag: { name: string }) => tag.name).sort(), [...originalTags, 'Second'].sort())
+
+  await setGroupPermissions(db, ['edit_bookmarks'])
+  assert.equal((await edit({ title: 'Legacy', description: 'Preserved grant', tags: ['Replacement'] })).status, 200)
+})
+
+test('editable level quotas apply immediately and count only successful direct publishes', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const reader = await createUser(owner)
+  const member = await login(reader.username, password)
+  const group = '/api/user-groups/group-level-0'
+  const quotas = { bookmarks: 1, comments: 2, favorites: 1, tags: 12 }
+  const changed = await request(group, 'PATCH', { permissions: ['add_bookmarks'], quotas }, owner)
+  assert.equal(changed.status, 200)
+  assert.deepEqual((await changed.json()).group.quotas, quotas)
+  for (const invalid of [{ comments: -1 }, { favorites: 'unlimited' }, { bookmarks: 1.5 }, { unknown: 2 }]) {
+    assert.equal((await request(group, 'PATCH', { quotas: invalid }, owner)).status, 400)
+  }
+  assert.equal((await request('/api/user-groups/group-level-4', 'PATCH', { quotas }, owner)).status, 403)
+
+  const publish = (name: string, cookie = member) => request('/api/bookmarks', 'POST', { ...input, url: `https://${name}.example` }, cookie)
+  const publishes = await Promise.all([publish('one'), publish('two')])
+  assert.deepEqual(publishes.map(response => response.status).sort(), [201, 409])
+  const { bookmark } = await publishes.find(response => response.status === 201)!.json()
+  assert.equal((await request(`/api/bookmarks/${bookmark.id}`, 'DELETE', undefined, owner)).status, 200)
+  assert.equal((await publish('after-delete')).status, 409)
+
+  const pending = await request('/api/submissions', 'POST', { ...input, url: 'https://reviewed.example' }, member)
+  assert.equal(pending.status, 201)
+  const { submission } = await pending.json()
+  assert.equal((await request(`/api/submissions/${submission.id}/approve`, 'POST', undefined, owner)).status, 200)
+  const level = await (await request('/api/me/level', 'GET', undefined, member)).json()
+  assert.equal(level.publishedBookmarks, 1)
+  assert.equal(level.approvedSites, 1)
+  assert.deepEqual(level.quotasByLevel[0], quotas)
+
+  const comment = (id: string, body: string, cookie = member) => request(`/api/bookmarks/${id}/comments`, 'POST', { body }, cookie)
+  const favorite = (id: string, cookie = member) => request(`/api/me/favorites/${id}`, 'PUT', undefined, cookie)
+  assert.equal((await comment('github', 'One')).status, 201)
+  assert.equal((await comment('github', 'Two')).status, 201)
+  assert.equal((await comment('github', 'Three')).status, 409)
+  assert.equal((await favorite('github')).status, 200)
+  assert.equal((await favorite('github')).status, 200)
+  assert.equal((await favorite('excalidraw')).status, 409)
+
+  const unlimited = { comments: null, favorites: null, bookmarks: null, tags: 12 }
+  assert.equal((await request(group, 'PATCH', { permissions: ['add_bookmarks', 'manage_groups'] }, owner)).status, 200)
+  assert.equal((await request('/api/user-groups/group-level-1', 'PATCH', { quotas: unlimited }, member)).status, 403)
+  assert.equal((await request(group, 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
+  const unlimitedGroup = await request(group, 'PATCH', { quotas: unlimited }, owner)
+  assert.equal(unlimitedGroup.status, 200)
+  assert.deepEqual((await unlimitedGroup.json()).group.quotas, unlimited)
+  assert.equal((await comment('github', 'Over the former limit')).status, 201)
+  assert.equal((await favorite('excalidraw')).status, 200)
+  assert.equal((await publish('unlimited')).status, 201)
+  const commentPage = await (await request('/api/bookmarks/github/comments', 'GET', undefined, member)).json()
+  assert.deepEqual(commentPage.commentQuota, { used: 3, limit: null })
+  const unlimitedProgress = await (await request('/api/me/level', 'GET', undefined, member)).json()
+  assert.equal(unlimitedProgress.level, 0)
+  assert.deepEqual(unlimitedProgress.quotasByLevel[0], unlimited)
+
+  assert.equal((await request(group, 'PATCH', { quotas: { comments: 0, favorites: 0, bookmarks: 0 } }, owner)).status, 200)
+  assert.equal((await comment('excalidraw', 'Disabled')).status, 409)
+  assert.equal((await favorite('notion')).status, 409)
+  assert.equal((await publish('disabled')).status, 409)
+  assert.equal((await comment('excalidraw', 'Administrator', owner)).status, 201)
+  assert.equal((await favorite('excalidraw', owner)).status, 200)
+  assert.equal((await publish('administrator', owner)).status, 201)
+
+  await db.run('INSERT INTO user_levels (user_id,level) VALUES (?,1)', [reader.id])
+  assert.equal((await request('/api/user-groups/group-level-1', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
+  assert.equal((await publish('after-upgrade')).status, 201)
+  assert.equal((await comment('excalidraw', 'After upgrading')).status, 201)
+  assert.equal((await favorite('excalidraw')).status, 200)
+})
+
+test('the level tag limit governs single and batch additions without removing existing tags', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const reader = await createUser(owner)
+  const member = await login(reader.username, password)
+  const group = '/api/user-groups/group-level-0'
+  const updated = await request(group, 'PATCH', {
+    permissions: ['add_bookmark_tags', 'remove_bookmark_tags'], quotas: { tags: 2 },
+  }, owner)
+  assert.equal(updated.status, 200)
+  assert.equal((await updated.json()).group.quotas.tags, 2)
+  for (const tags of [-1, 13, 1.5, null, '2']) {
+    assert.equal((await request(group, 'PATCH', { quotas: { tags } }, owner)).status, 400)
+  }
+  async function create(name: string, tags: string[]) {
+    const response = await request('/api/bookmarks', 'POST', { ...input, url: `https://${name}.example`, tags }, owner)
+    assert.equal(response.status, 201)
+    return (await response.json()).bookmark.id as string
+  }
+  const first = await create('tag-limit-first', ['Original tag'])
+  const second = await create('tag-limit-second', [])
+  const edit = (body: object, cookie = member) => request('/api/bookmarks/' + first, 'PATCH', body, cookie)
+  const readTags = async (id: string) => (await db.all<{ name: string }>(
+    'SELECT name FROM bookmark_tags JOIN tags ON tags.id = tag_id WHERE bookmark_id = ? ORDER BY name', [id],
+  )).map(tag => tag.name)
+  const added = await Promise.all(['One', 'Two'].map(name => edit({ addTags: [name] })))
+  assert.deepEqual(added.map(response => response.status).sort(), [200, 409])
+  const firstTags = await readTags(first)
+  assert.equal(firstTags.length, 2)
+  assert.ok(firstTags.includes('Original tag'))
+  assert.equal((await edit({ addTags: firstTags })).status, 200)
+  assert.equal((await edit({ tags: [...firstTags, 'Additional'] })).status, 409)
+
+  const batch = await request('/api/bookmarks/batch-tags', 'POST', {
+    mode: 'add', tags: ['Do not persist'], bookmarkIds: [first, second],
+  }, member)
+  assert.equal(batch.status, 409)
+  assert.deepEqual(await readTags(first), firstTags)
+  assert.deepEqual(await readTags(second), [])
+  assert.equal(await db.get('SELECT id FROM tags WHERE normalized_name = ?', ['do not persist']), undefined)
+
+  assert.equal((await edit({ addTags: ['Replacement'], removeTags: ['Original tag'] })).status, 200)
+  assert.equal((await edit({ addTags: ['Administrator tag'] }, owner)).status, 200)
+  assert.equal((await request(group, 'PATCH', { quotas: { tags: 0 } }, owner)).status, 200)
+  assert.equal((await readTags(first)).length, 3)
+  assert.equal((await edit({ addTags: ['Over the limit'] })).status, 409)
+  assert.equal((await edit({ removeTags: ['Replacement'] })).status, 200)
+  assert.equal((await readTags(first)).length, 2)
 })

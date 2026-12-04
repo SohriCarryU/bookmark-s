@@ -171,6 +171,72 @@ test('editing another member bookmark records distinct content editors while cre
   }
 });
 
+test('NSFW switch shows a removable block when no bookmark uses the tag', async ({ page, context, baseURL }) => {
+  const member = await createUser('e2e-nsfw-no-tag');
+  await context.addCookies(fixtureCookies(baseURL, member));
+  const { nsfwTagIds } = await (await context.request.get('/api/me/preferences')).json();
+  expect(nsfwTagIds).toEqual([]);
+  await page.goto('/?view=personalization');
+  const show = page.getByRole('switch', { name: '开启NSFW', exact: true });
+  const chip = page.getByRole('button', { name: '取消屏蔽 NSFW', exact: true });
+  await expect(show).not.toBeChecked();
+  await expect(chip).toHaveText('#NSFW');
+  await expect(page.getByText('已屏蔽 1 个标签', { exact: true })).toBeVisible();
+  await show.click();
+  await expect(chip).toHaveCount(0);
+  await expect(show).toBeEnabled();
+  await show.click();
+  await expect(chip).toBeVisible();
+  await expect(chip).toBeEnabled();
+  await page.reload();
+  await chip.click();
+  await expect(show).toBeChecked();
+  await savePreferences(page);
+  await page.reload();
+  await expect(show).toBeChecked();
+  await expect(chip).toHaveCount(0);
+});
+
+test('NSFW switch and tag checkbox stay in sync without saving other pending choices', async ({ page, context, baseURL }) => {
+  const { nsfwTagIds } = await (await admin.get('/api/me/preferences')).json();
+  const bookmark = await createBookmark('E2E NSFW tag fixture', ['NSFW']);
+  const tag = bookmark.tags[0];
+  const member = await createUser('e2e-nsfw-reader');
+  try {
+    await context.addCookies(fixtureCookies(baseURL, member));
+    await page.goto('/?view=personalization');
+    const show = page.getByRole('switch', { name: '开启NSFW', exact: true });
+    const blocked = page.getByRole('checkbox', { name: '屏蔽 NSFW', exact: true });
+    const other = page.getByRole('checkbox', { name: '屏蔽 AI', exact: true });
+    await expect(show).not.toBeChecked();
+    await expect(blocked).toBeChecked();
+    await other.check();
+    await show.click();
+    await expect(show).toBeChecked();
+    await expect(show).toBeEnabled();
+    await expect(blocked).not.toBeChecked();
+    await expect(other).toBeChecked();
+    expect((await (await context.request.get('/api/me/preferences')).json()).blockedTagIds).toEqual([]);
+    expect((await bootstrap(context.request)).bookmarks.some(item => item.id === bookmark.id)).toBe(true);
+    expect((await bootstrap()).bookmarks.some(item => item.id === bookmark.id)).toBe(false);
+
+    await show.click();
+    await expect(show).not.toBeChecked();
+    await expect(show).toBeEnabled();
+    await expect(blocked).toBeChecked();
+    await blocked.uncheck();
+    await expect(show).toBeChecked();
+    await savePreferences(page);
+    await page.reload();
+    await expect(show).toBeChecked();
+    await expect(blocked).not.toBeChecked();
+    await expect(other).toBeChecked();
+  } finally {
+    expect((await admin.delete(`/api/bookmarks/${bookmark.id}`)).ok()).toBeTruthy();
+    if (!nsfwTagIds.includes(tag.id)) expect((await admin.delete(`/api/tags/${tag.id}`)).ok()).toBeTruthy();
+  }
+});
+
 test('personal blocked tags hide any matching bookmark only for that user, can be cleared, and password changes invalidate prior sessions', async ({ page, context, baseURL }) => {
   const user = await createUser('e2e-personal-user');
   const peer = await createUser('e2e-personal-peer');

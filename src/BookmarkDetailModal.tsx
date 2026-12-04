@@ -164,7 +164,7 @@ export default function BookmarkDetailModal({ bookmark, hostname, user, snapshot
           {user ? <form onSubmit={post} className="bookmark-detail-composer">
             {quota && <p className="bookmark-detail-muted bookmark-comment-quota">
               {quota.limit === null ? `本书签已评论 ${quota.used} 条 · 不限数量` : `本书签已评论 ${quota.used} / ${quota.limit} 条。`}
-              {quotaReached && "已达当前等级上限，删除自己的评论或升级后可继续发表。"}
+              {quota.limit === 0 ? "当前等级未开放评论。" : quotaReached && "已达当前等级上限，删除自己的评论或升级后可继续发表。"}
             </p>}
             <label className="form-field">
               发表评论

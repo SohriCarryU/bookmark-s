@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Hash, KeyRound, LoaderCircle, Save, Search, SlidersHorizontal, X } from "lucide-react";
 import { api, messageOf } from "./api";
-import type { TagCount, User } from "./types";
+import type { PersonalPreferences, User } from "./types";
 import SettingsSection from "./SettingsSection";
 import "./settings.css";
 import "./personalization.css";
 
-type Preferences = { blockedTagIds: string[]; tags: TagCount[] };
+type PreferenceDraft = Pick<PersonalPreferences, "blockedTagIds" | "nsfwEnabled">;
+const emptyPreferences: PersonalPreferences = { tags: [], blockedTagIds: [], nsfwEnabled: false, nsfwTagIds: [] };
+
+function withNsfw(draft: PreferenceDraft, tagIds: string[], enabled: boolean): PreferenceDraft {
+  const otherIds = draft.blockedTagIds.filter((id) => !tagIds.includes(id));
+  return { nsfwEnabled: enabled, blockedTagIds: enabled ? otherIds : [...otherIds, ...tagIds] };
+}
 
 export default function PersonalizationPage({ user, onChanged, onNotify, onPasswordChanged }: {
   user: User;
@@ -15,9 +21,8 @@ export default function PersonalizationPage({ user, onChanged, onNotify, onPassw
   onPasswordChanged: () => Promise<void>;
 }) {
   const id = useId();
-  const [tags, setTags] = useState<TagCount[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [savedIds, setSavedIds] = useState<string[]>([]);
+  const [saved, setSaved] = useState(emptyPreferences);
+  const [draft, setDraft] = useState<PreferenceDraft>(emptyPreferences);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -33,11 +38,10 @@ export default function PersonalizationPage({ user, onChanged, onNotify, onPassw
     setLoading(true);
     setLoadError("");
     try {
-      const result = await api<Preferences>("/me/preferences", { signal });
+      const result = { ...emptyPreferences, ...await api<PersonalPreferences>("/me/preferences", { signal }) };
       if (signal?.aborted || version !== requestVersion.current) return;
-      setTags(result.tags);
-      setSelectedIds(result.blockedTagIds);
-      setSavedIds(result.blockedTagIds);
+      setSaved(result);
+      setDraft(result);
     } catch (error) {
       if (!signal?.aborted && version === requestVersion.current) setLoadError(messageOf(error));
     } finally {
@@ -51,31 +55,41 @@ export default function PersonalizationPage({ user, onChanged, onNotify, onPassw
     return () => { controller.abort(); ++requestVersion.current; };
   }, [user.id, loadPreferences]);
 
+  const { tags, nsfwTagIds } = saved;
+  const { blockedTagIds: selectedIds, nsfwEnabled } = draft;
   const matchingTags = useMemo(() => {
     const term = search.trim().normalize("NFKC").toLocaleLowerCase();
     return tags.filter((tag) => tag.name.normalize("NFKC").toLocaleLowerCase().includes(term));
   }, [tags, search]);
-  const selectedTags = tags.filter((tag) => selectedIds.includes(tag.id));
-  const changed = selectedIds.length !== savedIds.length || selectedIds.some((tagId) => !savedIds.includes(tagId));
+  const selectedTags = tags.filter((tag) => selectedIds.includes(tag.id) && !nsfwTagIds.includes(tag.id));
+  const blockedCount = selectedTags.length + Number(!nsfwEnabled);
+  const changed = nsfwEnabled !== saved.nsfwEnabled || selectedIds.length !== saved.blockedTagIds.length
+    || selectedIds.some((tagId) => !saved.blockedTagIds.includes(tagId));
 
   function toggleTag(tagId: string) {
     if (loading || saving) return;
-    setSelectedIds((current) => current.includes(tagId) ? current.filter((item) => item !== tagId) : [...current, tagId]);
+    setDraft((current) => {
+      const blocked = current.blockedTagIds.includes(tagId);
+      if (nsfwTagIds.includes(tagId)) return withNsfw(current, nsfwTagIds, blocked);
+      return { ...current, blockedTagIds: blocked ? current.blockedTagIds.filter((item) => item !== tagId) : [...current.blockedTagIds, tagId] };
+    });
   }
 
-  async function savePreferences(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (loading || saving || loadError || !changed) return;
+  async function savePreferences(patch: Partial<PreferenceDraft>, onlyNsfw = false) {
+    if (loading || saving || loadError) return;
     const version = ++requestVersion.current;
     setSaving(true);
     setSaveError("");
     try {
-      const result = await api<Preferences>("/me/preferences", { method: "PATCH", body: JSON.stringify({ blockedTagIds: selectedIds }) });
+      const result = { ...emptyPreferences, ...await api<PersonalPreferences>("/me/preferences", { method: "PATCH", body: JSON.stringify(patch) }) };
       if (version !== requestVersion.current) return;
-      setTags(result.tags);
-      setSelectedIds(result.blockedTagIds);
-      setSavedIds(result.blockedTagIds);
-      onNotify("屏蔽设置已保存，仅影响你的收藏馆");
+      setSaved(result);
+      setDraft((current) => {
+        if (!onlyNsfw) return result;
+        const remaining = current.blockedTagIds.filter((id) => !nsfwTagIds.includes(id));
+        return withNsfw({ ...current, blockedTagIds: remaining }, result.nsfwTagIds, result.nsfwEnabled);
+      });
+      onNotify(onlyNsfw ? (result.nsfwEnabled ? "已显示 NSFW 书签" : "已屏蔽 NSFW 书签") : "屏蔽设置已保存，仅影响你的收藏馆");
       try {
         await onChanged();
       } catch (error) {
@@ -133,10 +147,28 @@ export default function PersonalizationPage({ user, onChanged, onNotify, onPassw
         {loading ? <div className="settings-list-status" role="status"><LoaderCircle className="spin" size={18} />正在加载个人设置…</div> : loadError ? (
           <div className="settings-list-error"><p className="form-error" role="alert">{loadError}</p><button type="button" className="secondary-button" onClick={() => void loadPreferences()}>重新加载个人设置</button></div>
         ) : (
-          <form onSubmit={savePreferences}>
+          <form onSubmit={(event) => { event.preventDefault(); if (changed) void savePreferences({ blockedTagIds: selectedIds, nsfwEnabled }); }}>
+            <div className="settings-permissions personalization-nsfw">
+              <div className="settings-permission-row">
+                <div className="settings-permission-copy">
+                  <label htmlFor={`${id}-nsfw`}>开启NSFW</label>
+                </div>
+                <button id={`${id}-nsfw`} type="button" role="switch" className="settings-switch" aria-checked={nsfwEnabled}
+                  disabled={saving} onClick={() => void savePreferences({ nsfwEnabled: !nsfwEnabled }, true)}>
+                  <span className="settings-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
             <div className="personalization-blocked-summary">
-              <div className="personalization-summary-heading"><p aria-live="polite">已屏蔽 <strong>{selectedIds.length}</strong> 个标签{changed && <span> · 待保存</span>}</p><button type="button" className="text-button" disabled={saving || !selectedIds.length} onClick={() => setSelectedIds([])}>清空屏蔽标签</button></div>
-              {selectedTags.length ? <div className="personalization-selected-tags">{selectedTags.map((tag) => <button type="button" key={tag.id} className="personalization-selected-tag" disabled={saving} aria-label={`取消屏蔽 ${tag.name}`} onClick={() => toggleTag(tag.id)}><span>#{tag.name}</span><X size={12} /></button>)}</div> : <p className="personalization-no-blocked">尚未屏蔽标签，你可以浏览所有可访问的收藏。</p>}
+              <div className="personalization-summary-heading">
+                <p aria-live="polite">已屏蔽 <strong>{blockedCount}</strong> 个标签{changed && <span> · 待保存</span>}</p>
+                <button type="button" className="text-button" disabled={saving || !blockedCount} onClick={() => setDraft({ blockedTagIds: [], nsfwEnabled: true })}>清空屏蔽标签</button>
+              </div>
+              {blockedCount ? <div className="personalization-selected-tags">
+                {!nsfwEnabled && <button type="button" className="personalization-selected-tag" disabled={saving} aria-label="取消屏蔽 NSFW"
+                  onClick={() => setDraft((current) => withNsfw(current, nsfwTagIds, true))}><span>#NSFW</span><X size={12} /></button>}
+                {selectedTags.map((tag) => <button type="button" key={tag.id} className="personalization-selected-tag" disabled={saving} aria-label={`取消屏蔽 ${tag.name}`} onClick={() => toggleTag(tag.id)}><span>#{tag.name}</span><X size={12} /></button>)}
+              </div> : <p className="personalization-no-blocked">尚未屏蔽标签，你可以浏览所有可访问的收藏。</p>}
             </div>
             <div className="form-field personalization-search-field"><label htmlFor={`${id}-tag-search`}>搜索屏蔽标签</label><div className="personalization-search-input"><Search size={16} aria-hidden="true" /><input id={`${id}-tag-search`} type="search" value={search} onChange={(event) => setSearch(event.target.value)} disabled={saving} placeholder="按名称查找全部标签…" /></div></div>
             <fieldset className="personalization-tags" disabled={saving}>

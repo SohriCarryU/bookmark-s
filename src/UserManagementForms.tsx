@@ -1,8 +1,10 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useState, type FormEvent, type ReactNode } from "react";
 import { LoaderCircle } from "lucide-react";
 import { api, messageOf } from "./api";
 import Modal from "./Modal";
-import { permissionKeys, permissionLabels, unlimitedQuotaPermission, type PermissionKey } from "../shared/permissions";
+import { permissionSections, permissionLabels, unlimitedQuotaPermission, type PermissionKey } from "../shared/permissions";
+import { maxBookmarkTags, quotaLabels, type GroupQuotas, type QuotaKey } from "../shared/user-levels";
+import { registrationMethodLabels } from "../shared/registration-methods";
 import type { AssignableGroup, ManagedUser, User, UserGroup } from "./types";
 
 const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -168,6 +170,7 @@ export function AccountDialog({ user, groups, onClose, onSaved }: DialogProps & 
     onClose={() => { if (!busy) onClose(); }}>
     <div className="users-dialog-body">
       <dl className="users-account-facts">
+        <div><dt>注册方式</dt><dd>{registrationMethodLabels[user.registrationMethod] ?? registrationMethodLabels.unknown}</dd></div>
         <div><dt>创建时间</dt><dd>{formatAccountDate(user.createdAt)}</dd></div>
         <div><dt>最近登录</dt><dd>{user.lastLoginAt ? formatAccountDate(user.lastLoginAt) : "暂无记录"}</dd></div>
         <div><dt>用户组</dt><dd>{user.isOwner ? "系统管理权限" : (user.groups ?? []).map((group) => group.name).join("、") || "未分组"}</dd></div>
@@ -187,38 +190,101 @@ export function AccountDialog({ user, groups, onClose, onSaved }: DialogProps & 
   </Modal>;
 }
 
+function QuotaChoice({ kind, label, value, checked, disabled, onChange }: {
+  kind: QuotaKey;
+  label: string;
+  value: number | null;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const isTagQuota = kind === "tags";
+  const [unlimited, setUnlimited] = useState(value === null);
+  const [quantity, setQuantity] = useState(value === null ? "" : String(value));
+  const enabled = checked && !disabled;
+  return <div className="users-choice users-quota-choice">
+    <label className="users-quota-toggle">
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      {label}
+    </label>
+    <div className={`form-field users-quota-input${isTagQuota ? " users-tag-quota-input" : ""}`}>
+      <input name={kind} aria-label={quotaLabels[kind]} type="number" min={kind === "bookmarks" || isTagQuota ? 0 : 1}
+        step={1} max={isTagQuota ? maxBookmarkTags : Number.MAX_SAFE_INTEGER} value={unlimited ? "" : quantity} placeholder={unlimited ? "—" : undefined}
+        required disabled={!enabled || unlimited} onChange={(event) => setQuantity(event.target.value)} />
+      <span className="users-quota-unit" aria-hidden="true">{!unlimited && (kind === "comments" ? "条 / 书签" : isTagQuota ? "个 / 书签" : "个")}</span>
+      {!isTagQuota && <button type="button" className="users-quota-unlimited" aria-pressed={unlimited}
+        aria-label={quotaLabels[kind] + "不限"} disabled={!enabled} onClick={() => setUnlimited(!unlimited)}>不限</button>}
+      {unlimited && <input type="hidden" name={kind} value="unlimited" disabled={!enabled} />}
+    </div>
+  </div>;
+}
+
+function quotaValue(value: FormDataEntryValue | null) {
+  return value === "unlimited" ? null : Number(value);
+}
+
 export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProps & { group?: UserGroup; currentUser: User }) {
+  const quotas = group?.quotas;
   const [permissions, setPermissions] = useState<PermissionKey[]>(group?.permissions ?? []);
   const [defaultGroup, setDefaultGroup] = useState(group?.isDefault ?? false);
+  const [canComment, setCanComment] = useState(quotas !== undefined && quotas.comments !== 0);
+  const [canFavorite, setCanFavorite] = useState(quotas !== undefined && quotas.favorites !== 0);
   const { busy, error, save } = useAccountAction(onSaved);
   const system = group?.isSystem ?? false;
-  const visiblePermissions = permissionKeys.filter((permission) => permission !== unlimitedQuotaPermission
-    || (group?.level === undefined && (currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission))));
+  const showUnlimited = group?.level === undefined &&
+    (currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission));
+  function setPermission(permission: PermissionKey, checked: boolean) {
+    setPermissions((current) => checked ? [...current, permission] : current.filter((item) => item !== permission));
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
-    void save(group ? "/user-groups/" + encodeURIComponent(group.id) : "/user-groups", group ? "PATCH" : "POST",
-      group ? "已保存用户组" : "已创建用户组", system ? { permissions } : {
-        name: values.get("name"), description: values.get("description"), permissions, isDefault: defaultGroup,
-      });
+    const details = { name: values.get("name"), description: values.get("description"), isDefault: defaultGroup };
+    if (!group) {
+      void save("/user-groups", "POST", "已创建用户组", details);
+      return;
+    }
+
+    const publishLimit = values.get("bookmarks");
+    const tagLimit = values.get("tags");
+    const quotaValues: Partial<GroupQuotas> | undefined = quotas ? {
+      comments: quotaValue(values.get("comments")),
+      favorites: quotaValue(values.get("favorites")),
+      ...(publishLimit === null ? {} : { bookmarks: quotaValue(publishLimit) }),
+      ...(tagLimit === null ? {} : { tags: Number(tagLimit) }),
+    } : undefined;
+    void save("/user-groups/" + encodeURIComponent(group.id), "PATCH", "已保存用户组",
+      system ? { permissions, quotas: quotaValues } : { ...details, permissions });
   }
-  return <Modal title={group ? "编辑 " + group.name : "创建用户组"} wide onClose={() => { if (!busy) onClose(); }}>
+  return <Modal title={group ? "编辑 " + group.name : "创建用户组"} wide={!!group} onClose={() => { if (!busy) onClose(); }}>
     <form className="users-dialog-body" onSubmit={submit}>
       {!system && <div className="users-form-columns">
         <label className="form-field">用户组名称<input name="name" defaultValue={group?.name} required maxLength={40} disabled={busy} data-autofocus /></label>
         <label className="form-field">说明<input name="description" defaultValue={group?.description} maxLength={160} disabled={busy} /></label>
       </div>}
-      <fieldset className="users-form-fieldset" disabled={busy}>
-        <legend>功能权限</legend>
+      {group && permissionSections.map(({ title, keys }) => <fieldset className="users-form-fieldset users-permission-section" key={title} disabled={busy}>
+        <legend>{title}</legend>
         <div className="users-choice-grid">
-          {visiblePermissions.map((permission) => <label className="users-choice" key={permission}>
-            <input type="checkbox" checked={permissions.includes(permission)}
-              disabled={!currentUser.isOwner && !currentUser.permissions?.includes(permission)}
-              onChange={(event) => setPermissions(event.target.checked ? [...permissions, permission] : permissions.filter((item) => item !== permission))} />
-            {permissionLabels[permission]}
-          </label>)}
+          {keys.filter((permission) => permission !== unlimitedQuotaPermission || showUnlimited).map((permission) => {
+            const checked = permissions.includes(permission);
+            const disabled = !currentUser.isOwner && !currentUser.permissions?.includes(permission);
+            if (permission === "add_bookmarks" && quotas) return <Fragment key={permission}>
+              <QuotaChoice kind="bookmarks" label={permissionLabels[permission]} value={quotas.bookmarks}
+                checked={checked} disabled={disabled} onChange={(enabled) => setPermission(permission, enabled)} />
+              <QuotaChoice kind="comments" label="发表评论" value={quotas.comments} checked={canComment} onChange={setCanComment} />
+              <QuotaChoice kind="favorites" label="收藏书签" value={quotas.favorites} checked={canFavorite} onChange={setCanFavorite} />
+            </Fragment>;
+            if (permission === "add_bookmark_tags" && quotas) return <QuotaChoice key={permission} kind="tags"
+              label={permissionLabels[permission]} value={quotas.tags} checked={checked} disabled={disabled}
+              onChange={(enabled) => setPermission(permission, enabled)} />;
+            return <label className="users-choice" key={permission}>
+              <input type="checkbox" checked={checked} disabled={disabled}
+                onChange={(event) => setPermission(permission, event.target.checked)} />
+              {permissionLabels[permission]}
+            </label>;
+          })}
         </div>
-      </fieldset>
+      </fieldset>)}
       {!system && <label className="users-choice"><input type="checkbox" checked={defaultGroup} disabled={busy}
         onChange={(event) => setDefaultGroup(event.target.checked)} />手动创建用户时默认加入此组</label>}
       {error && <p role="alert" className="form-error">{error}</p>}

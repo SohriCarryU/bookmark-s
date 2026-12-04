@@ -1,6 +1,7 @@
 import type { BookmarkRankings } from "../shared/bookmark-ranking";
-import type { LevelProgress, UserLevel } from "../shared/user-levels";
-import type { LinuxDoSettings } from "../shared/linuxdo-login";
+import type { GroupQuotas, LevelProgress, UserLevel } from "../shared/user-levels";
+import type { RegistrationMethod } from "../shared/registration-methods";
+import type { LinuxDoRegistration, LinuxDoSettings } from "../shared/linuxdo-login";
 import type { PermissionKey } from "../shared/permissions";
 export type { PermissionKey } from "../shared/permissions";
 
@@ -66,6 +67,7 @@ export type UserGroup = {
   isSystem: boolean;
   isDefault: boolean;
   level?: UserLevel;
+  quotas?: GroupQuotas;
   memberCount?: number;
   manageable?: boolean;
 };
@@ -73,6 +75,7 @@ export type ManagedUser = User & {
   createdAt: string | null;
   lastLoginAt: string | null;
   disabledAt: string | null;
+  registrationMethod: RegistrationMethod;
   manageable: boolean;
 };
 export type AssignableGroup = UserGroup & { assignable: boolean };
@@ -114,6 +117,7 @@ export type Bootstrap = {
   user: User | null;
   loginProviders?: LoginProvider[];
   linuxDoSettings?: LinuxDoSettings;
+  linuxDoRegistration?: LinuxDoRegistration;
   registrationDisabled?: boolean;
   siteMode: "public" | "private";
   /** @deprecated User capabilities are configured through user groups. */
@@ -140,6 +144,8 @@ export type BookmarkInput = Pick<
 export type PersonalPreferences = {
   blockedTagIds: string[];
   tags: TagCount[];
+  nsfwEnabled: boolean;
+  nsfwTagIds: string[];
 };
 export type OperationBookmark = Bookmark & {
   categories: Pick<Category, "id" | "name">[];

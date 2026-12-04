@@ -10,11 +10,11 @@ import type { LinuxDoSettings } from "../shared/linuxdo-login";
 import "./settings.css";
 
 function withDefaults(settings: SiteSettings): SiteSettings {
-  return { ...settings, cacheSiteIcons: settings.cacheSiteIcons ?? true, registrationDisabled: settings.registrationDisabled ?? false };
+  return { ...settings, cacheSiteIcons: settings.cacheSiteIcons ?? true, registrationDisabled: settings.registrationDisabled ?? true };
 }
 
 const switchMessages = {
-  registrationDisabled: ["已允许新用户注册", "已禁止新用户注册"],
+  registrationDisabled: ["已开放直接注册", "已关闭直接注册"],
   cacheSiteIcons: ["已关闭服务器缓存图标，改由浏览器直接加载", "已开启服务器缓存图标"],
 } as const;
 type SiteSwitch = keyof typeof switchMessages;
@@ -141,11 +141,11 @@ export default function SettingsPage({
           <div className="settings-permissions settings-registration">
             <div className="settings-permission-row">
               <div className="settings-permission-copy">
-                <label htmlFor={`${id}-registration-disabled`}>禁止新用户注册</label>
-                <p id={`${id}-registration-hint`}>开启后，公开站点只接受已有账号登录。具有用户管理权限的账号可以手动创建用户。</p>
+                <label htmlFor={`${id}-registration-disabled`}>开放直接注册</label>
+                <p id={`${id}-registration-hint`}>访客可用用户名和密码创建账号。Linux DO 注册使用独立开关。</p>
               </div>
               <button id={`${id}-registration-disabled`} type="button" role="switch" className="settings-switch"
-                aria-checked={saved.registrationDisabled} aria-describedby={`${id}-registration-hint`}
+                aria-checked={!saved.registrationDisabled} aria-describedby={`${id}-registration-hint`}
                 aria-busy={busy === "registrationDisabled"} disabled={!!busy} onClick={() => void toggleSwitch("registrationDisabled")}>
                 <span className="settings-switch-thumb" aria-hidden="true" />
               </button>
@@ -154,7 +154,7 @@ export default function SettingsPage({
           </div>
         )}
       </SettingsSection>
-      <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} registrationDisabled={saved.registrationDisabled} onChanged={refreshSession} onNotify={onNotify} />
+      <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} onChanged={refreshSession} onNotify={onNotify} />
       <SettingsSection
         headingId={`${id}-icons-heading`}
         title="网站图标"

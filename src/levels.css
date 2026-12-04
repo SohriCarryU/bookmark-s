@@ -1,4 +1,4 @@
-.levels-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0 0 18px; }
+.levels-overview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 0 0 18px; }
 .levels-overview > div { min-width: 0; padding: 16px; border: 1px solid var(--border); background: #fffefa; border-radius: 11px; }
 .levels-overview dt { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .levels-overview dt svg { flex-shrink: 0; }
@@ -28,7 +28,7 @@
 .levels-table .settings-badge { vertical-align: middle; }
 @media (max-width: 880px) { .levels-steps { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 480px) {
-  .levels-overview { gap: 6px; }
+  .levels-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .levels-overview > div { padding: 9px; }
   .levels-overview dd { font-size: 19px; }
   .levels-overview dt svg { display: none; }

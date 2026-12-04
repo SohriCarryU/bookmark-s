@@ -52,6 +52,7 @@ import DeleteCategoryModal from "./DeleteCategoryModal";
 import CategoryOrderModal from "./CategoryOrderModal";
 import Modal from "./Modal";
 import TagFilters from "./TagFilters";
+import ThemeSelect from "./ThemeSelect";
 import SettingsPage from "./SettingsPage";
 import UsersPage from "./UsersPage";
 import PersonalizationPage from "./PersonalizationPage";
@@ -64,16 +65,17 @@ import FavoriteButton from "./FavoriteButton";
 import SiteIcon from "./SiteIcon";
 import { CategoryIcon } from "./folderIcons";
 import { BatchTagsModal, ManageTagsModal } from "./TagModals";
-import useNavigation, { availableNavigation, type NavigationState } from "./useNavigation";
+import useNavigation, { availableNavigation, pageSizes, type NavigationState } from "./useNavigation";
 import useFavorites from "./useFavorites";
 import type { Bookmark, Bootstrap, Category, Submission } from "./types";
-import type { PermissionKey } from "../shared/permissions";
+import { bookmarkEditPermissions, type PermissionKey } from "../shared/permissions";
+import { maxBookmarkTags } from "../shared/user-levels";
 import { compareBookmarkPopularity, type BookmarkVote } from "../shared/bookmark-ranking";
 import { linuxDoBookmarkParam, linuxDoResultParam } from "../shared/linuxdo-login";
 
 type ModalState =
   | null
-  | { kind: "login"; returnToBookmarkId?: string; initialError?: string }
+  | { kind: "login"; returnToBookmarkId?: string; initialError?: string; finishingLinuxDo?: boolean }
   | { kind: "share" }
   | { kind: "category"; category?: Category }
   | { kind: "delete-category"; category: Category }
@@ -87,6 +89,7 @@ type ModalState =
   | { kind: "bookmark-detail"; bookmarkId: string }
   | { kind: "delete"; bookmark: Bookmark };
 const number = new Intl.NumberFormat("zh-CN");
+const pageSizeOptions = pageSizes.map((value) => ({ value, label: `${value} 个` }));
 const compact = new Intl.NumberFormat("en", {
   notation: "compact",
   maximumFractionDigits: 1,
@@ -156,6 +159,12 @@ export default function App() {
   const can = (permission: PermissionKey) => !!data?.user && (data.user.isOwner || permissions.has(permission));
   const isAdmin = can("manage_users");
   const canAddBookmarks = can("add_bookmarks");
+  const canEditBookmarks = bookmarkEditPermissions.some(can);
+  const canDeleteBookmarks = can("delete_bookmarks");
+  const canAddBookmarkTags = can("add_bookmark_tags");
+  const canRemoveBookmarkTags = can("remove_bookmark_tags");
+  const bookmarkTagLimit = data?.levelProgress?.quotasByLevel?.[data.levelProgress.level]?.tags ?? maxBookmarkTags;
+  const canBatchTags = canAddBookmarkTags || canRemoveBookmarkTags;
   const canPinCategoryBookmarks = can("pin_category_bookmarks") || !!data?.user?.canPinCategoryBookmarks;
   const canPinAllBookmarks = can("pin_all_bookmarks") || !!data?.user?.canPinAllBookmarks;
   const canPinBookmarks = category ? canPinCategoryBookmarks : canPinAllBookmarks;
@@ -170,22 +179,27 @@ export default function App() {
   const canReviewSubmissions = can("review_submissions");
   const canViewContent = data?.canViewContent ?? false;
   const hasLoadedData = data !== null;
+  const registrationPromptShown = useRef(false);
 
   useEffect(() => {
     if (!data) return;
     const url = new URL(window.location.href);
     const result = url.searchParams.get(linuxDoResultParam);
-    if (!result) return;
-    const bookmarkId = url.searchParams.get(linuxDoBookmarkParam);
+    const pending = data.linuxDoRegistration;
+    if (!result && (!pending || registrationPromptShown.current)) return;
+    const bookmarkId = pending?.bookmarkId ?? url.searchParams.get(linuxDoBookmarkParam);
     const visibleBookmark = data.bookmarks.find((bookmark) => bookmark.id === bookmarkId);
     url.searchParams.delete(linuxDoResultParam);
     url.searchParams.delete(linuxDoBookmarkParam);
     window.history.replaceState(window.history.state, "", url);
-    if (result === "success" && data.user) {
+    if (!data.user && pending && (result === "register" || !result)) {
+      registrationPromptShown.current = true;
+      setModal({ kind: "login", finishingLinuxDo: true, returnToBookmarkId: visibleBookmark?.id });
+    } else if (result === "success" && data.user) {
       if (visibleBookmark) setModal({ kind: "bookmark-detail", bookmarkId: visibleBookmark.id });
       setToast({ message: "欢迎回来" });
-    } else if (!data.user) {
-      const initialError = linuxDoErrors.get(result === "success" ? "expired" : result);
+    } else if (!data.user && result) {
+      const initialError = linuxDoErrors.get(result === "success" || result === "register" ? "expired" : result);
       if (initialError) setModal({ kind: "login", returnToBookmarkId: visibleBookmark?.id, initialError });
     }
   }, [data]);
@@ -286,14 +300,16 @@ export default function App() {
       if (!current || current.kind === "login") return current;
       if (!canViewContent) return null;
       if (current.kind === "share") return current;
-      if (current.kind === "bookmark") return canAddBookmarks && (!current.bookmark || can("edit_bookmarks")) ? current : null;
+      if (current.kind === "bookmark") return (current.bookmark ? canEditBookmarks : canAddBookmarks) ? current : null;
       if (current.kind === "bookmark-history") return canViewOperations ? current : null;
       if (current.kind === "category" || current.kind === "delete-category" || current.kind === "category-order") return can("manage_categories") ? current : null;
-      if (current.kind === "tags" || current.kind === "batch-tags") return can("manage_tags") ? current : null;
+      if (current.kind === "tags") return canManageTags ? current : null;
+      if (current.kind === "batch-tags") return (current.mode === "add" ? canAddBookmarkTags : canRemoveBookmarkTags) ? current : null;
+      if (current.kind === "delete") return canDeleteBookmarks ? current : null;
       if (current.kind === "review" || current.kind === "inbox") return canReviewSubmissions ? current : null;
       return current;
     });
-  }, [canViewContent, canAddBookmarks, canViewOperations, canReviewSubmissions, canManageCategories, canManageTags]);
+  }, [canViewContent, canAddBookmarks, canEditBookmarks, canDeleteBookmarks, canViewOperations, canReviewSubmissions, canManageCategories, canManageTags, canAddBookmarkTags, canRemoveBookmarkTags]);
   useEffect(() => {
     if (modal?.kind === "bookmark-detail" && !detailBookmark) setModal(null);
   }, [modal, detailBookmark]);
@@ -307,11 +323,11 @@ export default function App() {
     setMobileOpen(false);
   }, [historyVersion]);
   useEffect(() => {
-    if (!canManageCategories && !canManageTags) {
+    if (!canBatchTags) {
       setBatchMode(false);
       setSelectedBookmarkIds([]);
     }
-  }, [canManageCategories, canManageTags]);
+  }, [canBatchTags]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -898,18 +914,13 @@ export default function App() {
           </div>}
           {canViewContent && <div className="sidebar-bottom">
             <div className="sidebar-share">
-              <span className="share-symbol">
-                <Sparkles size={21} />
-              </span>
-              <h3>好东西，一起分享</h3>
-              <p>
-                发现了宝藏网站？
-                <br />
-                让它成为大家的下一次灵感。
-              </p>
+              <h3>
+                <Sparkles size={21} aria-hidden="true" />
+                匿名分享
+              </h3>
               <button onClick={() => setModal({ kind: "share" })}>
                 <Plus size={15} />
-                分享一个好网站
+                分享一个书签
               </button>
             </div>
           </div>}
@@ -998,7 +1009,7 @@ export default function App() {
           {canOpenSettings && view === "settings" ? (
             <main className="main-content">
               <SettingsPage
-                settings={{ siteMode: data!.siteMode, cacheSiteIcons: data?.cacheSiteIcons ?? true, registrationDisabled: data?.registrationDisabled ?? false }}
+                settings={{ siteMode: data!.siteMode, cacheSiteIcons: data?.cacheSiteIcons ?? true, registrationDisabled: data?.registrationDisabled ?? true }}
                 linuxDoSettings={data?.linuxDoSettings}
                 canManageSettings={canManageSettings}
                 canManageBackups={canManageBackups}
@@ -1017,7 +1028,7 @@ export default function App() {
           ) : data?.user && view === "levels" ? (
             <main className="main-content">
               <LevelsPage progress={data.levelProgress ?? { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount }}
-                onShare={() => setModal({ kind: "share" })} onRefresh={refreshLevels} />
+                canPublish={canAddBookmarks} onShare={() => setModal({ kind: "share" })} onRefresh={refreshLevels} />
             </main>
           ) : data?.user && view === "personalization" ? (
             <main className="main-content">
@@ -1148,12 +1159,9 @@ export default function App() {
                   </p>
                 </div>
                 <div className="collection-tools">
-                  <label className="page-size-control">
-                    <span>每页</span>
-                    <select aria-label="每页显示" value={pageSize} onChange={(event) => navigate({ pageSize: Number(event.target.value), page: 1 })}>
-                      {[20, 50, 100].map((size) => <option key={size} value={size}>{size} 个</option>)}
-                    </select>
-                  </label>
+                  <ThemeSelect className="page-size-control" label="每页显示" labelText="每页"
+                    value={String(pageSize)} options={pageSizeOptions}
+                    onChange={(value) => navigate({ pageSize: Number(value), page: 1 })} />
                   <div className="sort-tabs" aria-label="排序方式">
                     <button
                       className={sort === "popular" ? "active" : ""}
@@ -1171,7 +1179,7 @@ export default function App() {
                       最近添加
                     </button>
                   </div>
-                  {can("manage_categories") && (
+                  {canBatchTags && (
                     <button
                       className={`secondary-button batch-mode-button${batchMode ? " active" : ""}`}
                       aria-pressed={batchMode}
@@ -1195,7 +1203,7 @@ export default function App() {
                   )}
                 </div>
               </div>
-              {can("manage_categories") && batchMode && (
+              {canBatchTags && batchMode && (
                 <div className="batch-toolbar">
                   <label className="batch-select">
                     <input
@@ -1216,7 +1224,7 @@ export default function App() {
                     已选 {selectedBookmarkIds.length}/200
                   </span>
                   <div className="batch-actions">
-                    <button
+                    {canAddBookmarkTags && <button
                       className="secondary-button"
                       disabled={!selectedBookmarkIds.length}
                       onClick={() =>
@@ -1229,8 +1237,8 @@ export default function App() {
                     >
                       <Plus size={14} />
                       添加标签
-                    </button>
-                    <button
+                    </button>}
+                    {canRemoveBookmarkTags && <button
                       className="secondary-button"
                       disabled={!selectedBookmarkIds.length}
                       onClick={() =>
@@ -1243,7 +1251,7 @@ export default function App() {
                     >
                       <Hash size={14} />
                       移除标签
-                    </button>
+                    </button>}
                     {selectedBookmarkIds.length > 0 && (
                       <button
                         className="text-button"
@@ -1341,7 +1349,7 @@ export default function App() {
                         }}
                       >
                         <div className="card-top">
-                          {can("manage_categories") && batchMode && (
+                          {canBatchTags && batchMode && (
                             <label className="batch-select card-select">
                               <input
                                 type="checkbox"
@@ -1389,7 +1397,7 @@ export default function App() {
                                   disabled={sessionChanging}
                                   onClick={() => void toggleFavorite(bookmark)}
                                 />
-                                {can("edit_bookmarks") && <><button
+                                {canEditBookmarks && <button
                                   className="icon-button"
                                   title="编辑书签"
                                   aria-label={`编辑 ${bookmark.title}`}
@@ -1398,8 +1406,8 @@ export default function App() {
                                   }
                                 >
                                   <Pencil size={14} />
-                                </button>
-                                <button
+                                </button>}
+                                {canDeleteBookmarks && <button
                                   className="icon-button delete-icon"
                                   title="删除书签"
                                   aria-label={`删除 ${bookmark.title}`}
@@ -1408,7 +1416,7 @@ export default function App() {
                                   }
                                 >
                                   <Trash2 size={14} />
-                                </button></>}
+                                </button>}
                               </div>
                             )}
                           </div>
@@ -1568,6 +1576,8 @@ export default function App() {
       {modal?.kind === "login" && (
         <LoginModal
           providers={data?.loginProviders}
+          directRegistration={data?.siteMode === "public" && data.registrationDisabled === false}
+          linuxDoRegistration={modal.finishingLinuxDo ? data?.linuxDoRegistration : undefined}
           returnToBookmarkId={modal.returnToBookmarkId}
           initialError={modal.initialError}
           onClose={() => setModal(modal.returnToBookmarkId
@@ -1605,7 +1615,9 @@ export default function App() {
           categories={categories}
           tags={tags}
           defaultCategory={category?.id}
-          canManageIcons={can("edit_bookmarks")}
+          editPermissions={bookmarkEditPermissions.filter(can)}
+          bookmarkTagLimit={bookmarkTagLimit}
+          canManageIcons={can("edit_bookmark_icon")}
           onClose={() => setModal(null)}
           onSaved={(bookmark) => {
             if (bookmark) updateBookmark(bookmark);
@@ -1634,7 +1646,7 @@ export default function App() {
           submission={modal.submission}
           categories={categories}
           tags={tags}
-          canManageIcons={can("edit_bookmarks")}
+          canManageIcons={can("edit_bookmark_icon")}
           onClose={() => setModal({ kind: "inbox" })}
           onSaved={(bookmark) => {
             if (bookmark) updateBookmark(bookmark);
@@ -1715,6 +1727,7 @@ export default function App() {
         <BatchTagsModal
           tags={tags}
           mode={modal.mode}
+          bookmarkTagLimit={bookmarkTagLimit}
           bookmarkIds={modal.bookmarkIds}
           onClose={() => setModal(null)}
           onSaved={async () => {

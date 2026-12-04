@@ -11,12 +11,13 @@ import type { SiteIconResolver } from './site-icons.js'
 import type { BookmarkSnapshotResolver } from './bookmark-snapshot.js'
 import type { WebDavBackupService } from './webdav-backup.js'
 import type { S3BackupService } from './s3-backup.js'
-import { allPermissions, permissionKeys, unlimitedQuotaPermission, type PermissionKey } from '../shared/permissions.js'
+import { allPermissions, bookmarkEditPermissions, bookmarkFieldPermissions, expandPermissions, permissionKeys, permissionLabels, unlimitedQuotaPermission, type PermissionKey } from '../shared/permissions.js'
 import { compareBookmarkPopularity, type BookmarkRanking } from '../shared/bookmark-ranking.js'
-import { getCommentQuota, getLevelProgress, levelLimitSql, recordEarnedLevel } from './user-levels.js'
-import { levelLimits, type EarnedLevel, type LevelProgress, type UserLevel } from '../shared/user-levels.js'
+import { directPublishesSql, getCommentQuota, getLevelProgress, getLevelQuotas, levelLimitSql, quotaColumns, recordEarnedLevel } from './user-levels.js'
+import { maxBookmarkTags, quotaKeys, quotaLabels, type EarnedLevel, type GroupQuotas, type LevelProgress, type UserLevel } from '../shared/user-levels.js'
+import { registrationMethodLabels, type RegistrationMethod } from '../shared/registration-methods.js'
 import { commonSecurityHeaders } from '../shared/security.js'
-import { externalLoginStartPath, linuxDoBookmarkParam, linuxDoCallbackPath, linuxDoProvider, linuxDoResultParam, type LinuxDoLoginResult, type LinuxDoSettings } from '../shared/linuxdo-login.js'
+import { externalLoginStartPath, linuxDoBookmarkParam, linuxDoCallbackPath, linuxDoProvider, linuxDoRegistrationPath, linuxDoResultParam, type LinuxDoLoginResult, type LinuxDoRegistration, type LinuxDoSettings } from '../shared/linuxdo-login.js'
 import { createLinuxDoClient, type LinuxDoConfig, type LinuxDoIdentity } from './linuxdo.js'
 
 export interface AppConfig {
@@ -84,6 +85,7 @@ export interface UserGroupSummary {
   isSystem: boolean
   isDefault: boolean
   level?: UserLevel
+  quotas?: GroupQuotas
 }
 interface UserGroup extends UserGroupSummary { memberCount: number }
 interface StoredUser extends Pick<User, 'id' | 'username' | 'role'> {
@@ -95,6 +97,7 @@ interface DirectoryUser extends Pick<User, 'id' | 'username' | 'role'> {
   createdAt: string | null
   lastLoginAt: string | null
   disabledAt: string | null
+  registrationMethod: RegistrationMethod
 }
 interface PasswordState { passwordHash: string; sessionVersion: number }
 export interface SiteSettings {
@@ -105,7 +108,7 @@ export interface SiteSettings {
 type SessionFingerprint = { fingerprint: string; expiresAt: number }
 type AppEnv = { Variables: { user: User | null; settings: SiteSettings; linuxDoSettings: LinuxDoSettings; visitorId: string; clientIp: string; accountRevision: number; authSession?: SessionFingerprint } }
 const userFields = 'id, username, role, password_hash AS passwordHash, session_version AS sessionVersion, disabled_at AS disabledAt'
-const groupPermissionKeys = new Set<string>(permissionKeys)
+const groupPermissionKeys = new Set<string>([...permissionKeys, 'edit_bookmarks'])
 function levelOfGroup(id: string): UserLevel | undefined {
   const level = /^group-level-([0-4])$/.exec(id)?.[1]
   return level === undefined ? undefined : Number(level) as UserLevel
@@ -115,7 +118,7 @@ function parsePermissions(value: string): PermissionKey[] {
     const parsed: unknown = JSON.parse(value || '[]')
     if (!Array.isArray(parsed)) return []
     if (parsed.includes('*')) return [...allPermissions]
-    return [...new Set(parsed.filter((item): item is PermissionKey => typeof item === 'string' && groupPermissionKeys.has(item)))]
+    return expandPermissions(parsed.filter((item): item is string => typeof item === 'string'))
   } catch { return [] }
 }
 const bookmarkFields = 'id, title, url, description, category_id AS categoryId, clicks, pinned, created_at AS createdAt, created_by AS createdBy, icon_url AS iconUrl'
@@ -124,14 +127,27 @@ const categoryFields = 'id, name, icon, color, sort_order AS sortOrder'
 const COOKIE_NAME = 'bookmark_s_session'
 const VISITOR_COOKIE_NAME = 'bookmark_s_visitor'
 const LINUXDO_STATE_SECONDS = 10 * 60
+const authTokenFormat = /^[A-Za-z0-9_-]{43}$/
+const MAX_BLOCKED_TAGS = 1000
+const hideNsfwBookmark = `NOT EXISTS (
+  SELECT 1 FROM bookmark_tags link JOIN nsfw_tags ON nsfw_tags.id = link.tag_id
+  WHERE link.bookmark_id = bookmarks.id AND NOT EXISTS (SELECT 1 FROM user_nsfw_opt_ins WHERE user_id = ?)
+)`
+const visibleBookmarkConditions = `${hideNsfwBookmark} AND NOT EXISTS (
+  SELECT 1 FROM bookmark_tags link JOIN user_blocked_tags blocked ON blocked.tag_id = link.tag_id
+  WHERE link.bookmark_id = bookmarks.id AND blocked.user_id = ? AND blocked.tag_id NOT IN (SELECT id FROM nsfw_tags)
+)`
 const siteSettingKeys = { siteMode: 'site_mode', cacheSiteIcons: 'cache_site_icons', registrationDisabled: 'registration_disabled' } as const
 const linuxDoSettingKeys = { loginEnabled: 'linuxdo_login_enabled', signupEnabled: 'linuxdo_signup_enabled' } as const
+const publicSite = `(SELECT value FROM settings WHERE key = '${siteSettingKeys.siteMode}') = 'public'`
+const directSignupAllowed = `${publicSite} AND (SELECT value FROM settings WHERE key = '${siteSettingKeys.registrationDisabled}') = '0'`
 const linuxDoLoginAllowed = `NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.loginEnabled}' AND value = '0')`
 const linuxDoSignupAllowed = `${linuxDoLoginAllowed}
   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.signupEnabled}' AND value = '0')
-  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${siteSettingKeys.registrationDisabled}' AND value = '1')
-  AND (SELECT value FROM settings WHERE key = '${siteSettingKeys.siteMode}') = 'public'`
-const guestRoutes = new Set(['/api/bootstrap', '/api/health', '/api/auth/login', '/api/auth/logout', externalLoginStartPath, linuxDoCallbackPath])
+  AND ${publicSite}`
+const directRegistrationPath = '/api/auth/register'
+const guestRoutes = new Set(['/api/bootstrap', '/api/health', '/api/auth/login', '/api/auth/logout', externalLoginStartPath,
+  linuxDoCallbackPath, linuxDoRegistrationPath, directRegistrationPath])
 const VISITOR_SECONDS = 60 * 60 * 24 * 180
 const SESSION_SECONDS = 60 * 60 * 24 * 7
 const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -170,10 +186,10 @@ function groupIdsField(value: unknown): string[] {
 }
 
 function permissionsField(value: unknown): PermissionKey[] {
-  if (!Array.isArray(value) || value.length > permissionKeys.length || value.some(permission => typeof permission !== 'string' || !groupPermissionKeys.has(permission))) {
+  if (!Array.isArray(value) || value.length > groupPermissionKeys.size || value.some(permission => typeof permission !== 'string' || !groupPermissionKeys.has(permission))) {
     throw new ApiError('权限列表格式不正确')
   }
-  return [...new Set(value)] as PermissionKey[]
+  return expandPermissions(value)
 }
 
 function tagName(value: unknown): TagInput {
@@ -185,13 +201,13 @@ function tagName(value: unknown): TagInput {
 
 function tagInputs(value: unknown): TagInput[] {
   if (value === undefined) return []
-  if (!Array.isArray(value) || value.length > 100) throw new ApiError('标签需要是名称数组，每个书签最多 12 个标签')
+  if (!Array.isArray(value) || value.length > 100) throw new ApiError(`标签需要是名称数组，每个书签最多 ${maxBookmarkTags} 个标签`)
   const unique = new Map<string, TagInput>()
   for (const input of value) {
     const tag = tagName(input)
     if (!unique.has(tag.normalizedName)) unique.set(tag.normalizedName, tag)
   }
-  if (unique.size > 12) throw new ApiError('每个书签最多 12 个标签')
+  if (unique.size > maxBookmarkTags) throw new ApiError(`每个书签最多 ${maxBookmarkTags} 个标签`)
   return [...unique.values()]
 }
 
@@ -208,6 +224,14 @@ function assignTagStatement(table: 'bookmark' | 'submission', ids: string[], tag
     sql: `INSERT OR IGNORE INTO ${table}_tags (${table}_id, tag_id)
       SELECT selected.value, tags.id FROM json_each(?) AS selected CROSS JOIN tags
       WHERE tags.normalized_name IN (SELECT value FROM json_each(?))`,
+    params: [JSON.stringify(ids), JSON.stringify(tags.map(tag => tag.normalizedName))],
+  }
+}
+
+function removeBookmarkTags(ids: string[], tags: TagInput[]): Statement {
+  return {
+    sql: `DELETE FROM bookmark_tags WHERE bookmark_id IN (SELECT value FROM json_each(?))
+      AND tag_id IN (SELECT id FROM tags WHERE normalized_name IN (SELECT value FROM json_each(?)))`,
     params: [JSON.stringify(ids), JSON.stringify(tags.map(tag => tag.normalizedName))],
   }
 }
@@ -252,6 +276,8 @@ export function createApp(db: Database, config: AppConfig) {
   const signingKey = crypto.subtle.importKey('raw', encoder.encode(config.sessionSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
   const linuxDo = createLinuxDoClient(config.linuxDo, publicOrigin)
   const linuxDoCookieName = linuxDo?.secure ? '__Host-bookmark_s_linuxdo' : 'bookmark_s_linuxdo'
+  const linuxDoRegistrationCookie = linuxDo?.secure ? '__Host-bookmark_s_linuxdo_register' : 'bookmark_s_linuxdo_register'
+  const linuxDoCookieOptions = { httpOnly: true, secure: linuxDo?.secure ?? false, sameSite: 'Lax', path: '/' } as const
   const rateLimiter = new RateLimiter()
   const owner: User = { id: 'owner', username: config.adminUsername, role: 'admin', canAddBookmarks: true, canPinBookmarks: true, canPinCategoryBookmarks: true, canPinAllBookmarks: true, isOwner: true }
 
@@ -265,27 +291,22 @@ export function createApp(db: Database, config: AppConfig) {
     return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(`${state}:${browserKey}`))))
   }
 
-  async function linuxDoAccount(identity: LinuxDoIdentity): Promise<StoredUser | 'denied' | 'unavailable' | 'signup-closed' | 'name-conflict'> {
-    const now = new Date().toISOString()
-    const findActiveAccount = () => db.get<StoredUser>(`UPDATE users SET last_login_at = MAX(COALESCE(last_login_at,''),?)
-      WHERE linuxdo_id = ? AND disabled_at IS NULL AND ${linuxDoLoginAllowed} RETURNING ${userFields}`, [now, identity.id])
-    const existing = await findActiveAccount()
-    if (existing) return existing
-    const id = crypto.randomUUID()
-    const key = validUsername(identity.username) ? usernameKey(identity.username) : ''
-    const validName = validUsername(key)
-    if (validName && key !== usernameKey(config.adminUsername)) await db.run(
-      `INSERT INTO users (id,username,username_key,password_hash,linuxdo_id,last_login_at)
-        SELECT ?,?,?,'',?,? WHERE ${linuxDoSignupAllowed}
-        ON CONFLICT DO NOTHING`, [id, identity.username, key, identity.id, now],
-    )
-    const account = await findActiveAccount()
-    if (account) return account
-    const { site, auth } = await getSettings()
-    if (!auth.loginEnabled) return 'unavailable'
-    if (await db.get('SELECT 1 FROM users WHERE linuxdo_id = ?', [identity.id])) return 'denied'
-    if (site.registrationDisabled || site.siteMode === 'private' || !auth.signupEnabled) return 'signup-closed'
-    return validName ? 'name-conflict' : 'unavailable'
+  function existingLinuxDoAccount(identityId: string) {
+    return db.get<StoredUser>(`UPDATE users SET last_login_at = MAX(COALESCE(last_login_at,''),?)
+      WHERE linuxdo_id = ? AND disabled_at IS NULL AND ${linuxDoLoginAllowed} RETURNING ${userFields}`,
+    [new Date().toISOString(), identityId])
+  }
+
+  function linuxDoRegistrationFingerprint(c: Context) {
+    const token = getCookie(c, linuxDoRegistrationCookie) ?? ''
+    return linuxDo && authTokenFormat.test(token) ? linuxDoFingerprint('registration', token) : undefined
+  }
+
+  async function pendingLinuxDoRegistration(c: Context): Promise<LinuxDoRegistration | undefined> {
+    const fingerprint = await linuxDoRegistrationFingerprint(c)
+    if (!fingerprint) return undefined
+    return db.get<LinuxDoRegistration>(`SELECT fingerprint AS id,username,bookmark_id AS bookmarkId FROM linuxdo_registration_states
+      WHERE fingerprint = ? AND expires_at > ? AND ${linuxDoSignupAllowed}`, [fingerprint, Date.now()])
   }
 
   async function getSettings(): Promise<{ site: SiteSettings; auth: LinuxDoSettings }> {
@@ -297,7 +318,7 @@ export function createApp(db: Database, config: AppConfig) {
       site: {
         siteMode: values.get(siteSettingKeys.siteMode) === 'private' ? 'private' : 'public',
         cacheSiteIcons: values.get(siteSettingKeys.cacheSiteIcons) !== '0',
-        registrationDisabled: values.get(siteSettingKeys.registrationDisabled) === '1',
+        registrationDisabled: values.get(siteSettingKeys.registrationDisabled) !== '0',
       },
       auth: { configured: !!linuxDo, loginEnabled: values.get(linuxDoSettingKeys.loginEnabled) !== '0', signupEnabled: values.get(linuxDoSettingKeys.signupEnabled) !== '0' },
     }
@@ -330,14 +351,21 @@ export function createApp(db: Database, config: AppConfig) {
   }
 
   async function listGroups(): Promise<UserGroup[]> {
-    const rows = await db.all<{ id: string; name: string; description: string; permissions: string; isSystem: number; isDefault: number; memberCount: number }>(
+    const rows = await db.all<GroupQuotas & { id: string; name: string; description: string; permissions: string; isSystem: number; isDefault: number; memberCount: number }>(
       `SELECT user_groups.id,user_groups.name,user_groups.description,user_groups.permissions,
-        user_groups.is_system AS isSystem,user_groups.is_default AS isDefault,COUNT(member.user_id) AS memberCount
+        user_groups.is_system AS isSystem,user_groups.is_default AS isDefault,COUNT(member.user_id) AS memberCount,
+        bookmark_limit AS bookmarks,comment_limit AS comments,favorite_limit AS favorites,tag_limit AS tags
        FROM user_groups LEFT JOIN effective_user_group_members member ON member.group_id = user_groups.id
        GROUP BY user_groups.id ORDER BY user_groups.is_system DESC,user_groups.name,user_groups.id`)
-    return rows.map(group => ({ id: group.id, name: group.name, description: group.description,
-      permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault),
-      level: levelOfGroup(group.id), memberCount: group.memberCount + (group.id === 'group-admin' ? 1 : 0) }))
+    return rows.map(group => {
+      const level = levelOfGroup(group.id)
+      return { id: group.id, name: group.name, description: group.description,
+        permissions: parsePermissions(group.permissions), isSystem: Boolean(group.isSystem), isDefault: Boolean(group.isDefault),
+        level, memberCount: group.memberCount + (group.id === 'group-admin' ? 1 : 0),
+        quotas: level !== undefined && level < 4
+          ? { bookmarks: group.bookmarks, comments: group.comments, favorites: group.favorites, tags: group.tags }
+          : undefined }
+    })
   }
 
   async function defaultGroupIds() {
@@ -365,8 +393,11 @@ export function createApp(db: Database, config: AppConfig) {
   }
 
   async function accountLevelProgress(user: User): Promise<LevelProgress | undefined> {
-    const progress = await getLevelProgress(db, user.id)
-    return progress && { ...progress, level: hasPermission(user, unlimitedQuotaPermission) ? 4 : progress.level }
+    const [progress, quotasByLevel, published] = await Promise.all([
+      getLevelProgress(db, user.id), getLevelQuotas(db), db.get<{ total: number }>(`SELECT (${directPublishesSql}) AS total`, [user.id]),
+    ])
+    return progress && { ...progress, quotasByLevel, publishedBookmarks: published?.total ?? 0,
+      level: hasPermission(user, unlimitedQuotaPermission) ? 4 : progress.level }
   }
 
   function publicGroup<T extends UserGroupSummary>(group: T, viewer: User) {
@@ -515,13 +546,6 @@ export function createApp(db: Database, config: AppConfig) {
     await next()
   }
 
-  async function requireBookmarkEditor(c: Context<AppEnv>, next: () => Promise<void>) {
-    const user = c.get('user')
-    if (!user) throw new ApiError('请先登录账户', 401)
-    if (!user.canPinBookmarks && !hasPermission(user, 'pin_category_bookmarks') && !hasPermission(user, 'pin_all_bookmarks') && !hasPermission(user, 'edit_bookmarks')) throw new ApiError('当前账户没有修改书签的权限', 403)
-    await next()
-  }
-
   async function validateBookmark(body: Record<string, unknown>) {
     const title = stringField(body.title, '网站名称', 80)
     const url = websiteUrl(body.url)
@@ -566,12 +590,9 @@ export function createApp(db: Database, config: AppConfig) {
   }
 
   async function visibleBookmark(c: Context<AppEnv>) {
-    const user = c.get('user')
-    const bookmark = await db.get<{ id: string; url: string }>(`
-      SELECT id,url FROM bookmarks WHERE id = ? AND NOT EXISTS (
-        SELECT 1 FROM bookmark_tags AS tags JOIN user_blocked_tags AS blocked ON blocked.tag_id = tags.tag_id
-        WHERE tags.bookmark_id = bookmarks.id AND blocked.user_id = ?
-      )`, [c.req.param('id'), user?.id ?? null])
+    const userId = c.get('user')?.id ?? null
+    const bookmark = await db.get<{ id: string; url: string }>(`SELECT id,url FROM bookmarks WHERE id = ? AND ${visibleBookmarkConditions}`,
+      [c.req.param('id'), userId, userId])
     if (!bookmark) throw new ApiError('这个书签不存在', 404)
     return bookmark
   }
@@ -621,18 +642,30 @@ export function createApp(db: Database, config: AppConfig) {
     )
   }
 
-  async function blockedTags(userId: string) {
-    const rows = await db.all<{ tagId: string }>('SELECT tag_id AS tagId FROM user_blocked_tags WHERE user_id = ? ORDER BY tag_id', [userId])
+  async function blockedTags(userId: string | null) {
+    const rows = await db.all<{ tagId: string }>(`SELECT tag_id AS tagId FROM user_blocked_tags
+      WHERE user_id = ? AND tag_id NOT IN (SELECT id FROM nsfw_tags)
+      UNION ALL SELECT id FROM nsfw_tags WHERE NOT EXISTS (SELECT 1 FROM user_nsfw_opt_ins WHERE user_id = ?)
+      ORDER BY tagId`, [userId, userId])
     return rows.map(row => row.tagId)
   }
 
   async function preferences(user: User) {
-    const blockedTagIds = await blockedTags(user.id)
-    const tags = await db.all<Tag & { count: number }>(`SELECT tags.id,tags.name,COUNT(bookmark_tags.bookmark_id) AS count FROM tags
-      LEFT JOIN bookmark_tags ON tags.id = bookmark_tags.tag_id GROUP BY tags.id
-      HAVING ? = 1 OR COUNT(bookmark_tags.bookmark_id) > 0 OR tags.id IN (SELECT value FROM json_each(?))
-      ORDER BY count DESC,tags.normalized_name,tags.id`, [hasPermission(user, 'manage_tags') ? 1 : 0, JSON.stringify(blockedTagIds)])
-    return { blockedTagIds, tags }
+    const nsfwEnabled = !!await db.get('SELECT 1 FROM user_nsfw_opt_ins WHERE user_id = ?', [user.id])
+    const rows = await db.all<Tag & { count: number; nsfw: number; blocked: number }>(`
+      SELECT tags.id,tags.name,COUNT(bookmark_tags.bookmark_id) AS count,nsfw_tags.id IS NOT NULL AS nsfw,
+        blocked.tag_id IS NOT NULL AS blocked
+      FROM tags LEFT JOIN bookmark_tags ON tags.id = bookmark_tags.tag_id
+      LEFT JOIN nsfw_tags ON nsfw_tags.id = tags.id
+      LEFT JOIN user_blocked_tags blocked ON blocked.user_id = ? AND blocked.tag_id = tags.id
+      GROUP BY tags.id HAVING ? = 1 OR count > 0 OR nsfw OR blocked
+      ORDER BY count DESC,tags.normalized_name,tags.id`, [user.id, hasPermission(user, 'manage_tags') ? 1 : 0])
+    return {
+      nsfwEnabled,
+      nsfwTagIds: rows.filter(tag => tag.nsfw).map(tag => tag.id),
+      blockedTagIds: rows.filter(tag => tag.nsfw ? !nsfwEnabled : tag.blocked).map(tag => tag.id).sort(),
+      tags: rows.map(({ id, name, count }) => ({ id, name, count })),
+    }
   }
 
   app.use('/api/*', async (c, next) => {
@@ -684,10 +717,10 @@ export function createApp(db: Database, config: AppConfig) {
       ...settings, canViewContent: false, user: null, loginProviders, categories: [], bookmarks: [], tags: [], favoriteBookmarkIds: [],
       stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
     })
-    const [categories, records, blockedTagIds, favorites, rankings, levelProgress, recentVisits] = await Promise.all([
+    const [categories, records, blockedTagIds, favorites, rankings, levelProgress, recentVisits, linuxDoRegistration] = await Promise.all([
       db.all<Category>(`SELECT ${categoryFields} FROM categories ORDER BY sort_order, name`),
       db.all<Bookmark>(`SELECT ${bookmarkFields} FROM bookmarks`),
-      user ? blockedTags(user.id) : Promise.resolve([] as string[]),
+      blockedTags(user?.id ?? null),
       user ? db.all<{ bookmarkId: string }>('SELECT bookmark_id AS bookmarkId FROM user_favorites WHERE user_id = ? ORDER BY created_at DESC,bookmark_id', [user.id]) : Promise.resolve([]),
       db.all<BookmarkRanking & { id: string }>(`
         SELECT bookmarks.id, COALESCE(votes.likes, 0) AS likes, COALESCE(votes.dislikes, 0) AS dislikes,
@@ -709,6 +742,7 @@ export function createApp(db: Database, config: AppConfig) {
       db.all<{ bookmarkId: string; visits: number }>(`SELECT bookmark_id AS bookmarkId, SUM(visits) AS visits
         FROM bookmark_recent_visits WHERE visited_at > unixepoch() - 86400 AND visited_at <= unixepoch()
         GROUP BY bookmark_id ORDER BY visits DESC, bookmark_id`),
+      !user && auth.configured && auth.loginEnabled && auth.signupEnabled ? pendingLinuxDoRegistration(c) : undefined,
     ])
     const blocked = new Set(blockedTagIds)
     const bookmarks = (await withTags(records, 'bookmark')).filter(bookmark => !bookmark.tags.some(tag => blocked.has(tag.id))).map(asBookmark)
@@ -729,6 +763,7 @@ export function createApp(db: Database, config: AppConfig) {
       user,
       loginProviders,
       linuxDoSettings: user && hasPermission(user, 'manage_settings') ? auth : undefined,
+      linuxDoRegistration,
       levelProgress,
       ...settings,
       canViewContent: true,
@@ -744,8 +779,7 @@ export function createApp(db: Database, config: AppConfig) {
     // Accept a saved, visible bookmark ID only. A query string can version the
     // browser image, but can never choose a fetch URL or override privacy mode.
     const bookmark = await db.get<{ url: string; iconUrl: string | null }>(`SELECT url,icon_url AS iconUrl FROM bookmarks WHERE id = ?
-      AND NOT EXISTS (SELECT 1 FROM bookmark_tags bt JOIN user_blocked_tags ub ON ub.tag_id = bt.tag_id
-        WHERE bt.bookmark_id = bookmarks.id AND ub.user_id = ?)`, [c.req.param('id'), user?.id ?? ''])
+      AND ${visibleBookmarkConditions}`, [c.req.param('id'), user?.id ?? null, user?.id ?? null])
     if (!bookmark || (!siteIconOrigin(bookmark.url) && !customSiteIconUrl(bookmark.iconUrl ?? '')) || !config.resolveSiteIcon) throw new ApiError('暂无可用的网站图标', 404)
     if (!c.get('settings').cacheSiteIcons) throw new ApiError('服务器图标缓存已关闭', 404)
     const publicMode = c.get('settings').siteMode === 'public'
@@ -818,11 +852,10 @@ export function createApp(db: Database, config: AppConfig) {
     const now = Date.now()
     await db.batch([
       { sql: 'DELETE FROM linuxdo_login_states WHERE expires_at <= ?', params: [now] },
+      { sql: 'DELETE FROM linuxdo_registration_states WHERE expires_at <= ?', params: [now] },
       { sql: 'INSERT INTO linuxdo_login_states (fingerprint,expires_at,bookmark_id) VALUES (?,?,?)', params: [fingerprint, now + LINUXDO_STATE_SECONDS * 1000, bookmarkId] },
     ])
-    setCookie(c, linuxDoCookieName, browserKey, {
-      httpOnly: true, secure: linuxDo.secure, sameSite: 'Lax', path: '/', maxAge: LINUXDO_STATE_SECONDS,
-    })
+    setCookie(c, linuxDoCookieName, browserKey, { ...linuxDoCookieOptions, maxAge: LINUXDO_STATE_SECONDS })
     return c.redirect(linuxDo.authorize(state))
   })
 
@@ -837,13 +870,12 @@ export function createApp(db: Database, config: AppConfig) {
     const states = c.req.queries('state')
     const state = states?.length === 1 ? states[0] : ''
     const browserKey = getCookie(c, linuxDoCookieName) ?? ''
-    const stateFormat = /^[A-Za-z0-9_-]{43}$/
-    if (!stateFormat.test(state) || !stateFormat.test(browserKey)) return finish('expired')
+    if (!authTokenFormat.test(state) || !authTokenFormat.test(browserKey)) return finish('expired')
     const pending = await db.get<{ bookmarkId: string | null }>(`DELETE FROM linuxdo_login_states
       WHERE fingerprint = ? AND expires_at > ? RETURNING bookmark_id AS bookmarkId`, [await linuxDoFingerprint(state, browserKey), Date.now()])
     if (!pending) return finish('expired')
     bookmarkId = pending.bookmarkId
-    deleteCookie(c, linuxDoCookieName, { secure: linuxDo.secure, sameSite: 'Lax', path: '/' })
+    deleteCookie(c, linuxDoCookieName, linuxDoCookieOptions)
     if (c.get('user')) return finish('success')
     if (!c.get('linuxDoSettings').loginEnabled) return finish('unavailable')
     const providerError = c.req.query('error')
@@ -858,10 +890,106 @@ export function createApp(db: Database, config: AppConfig) {
       if (!(error instanceof ApiError)) throw error
       return finish(error.status === 403 ? 'denied' : 'unavailable')
     }
-    const account = await linuxDoAccount(identity)
-    if (typeof account === 'string') return finish(account)
+    const account = await existingLinuxDoAccount(identity.id)
+    if (account) {
+      await setSession(c, account, account.sessionVersion, linuxDo.secure)
+      return finish('success')
+    }
+
+    const { site, auth } = await getSettings()
+    if (!auth.loginEnabled) return finish('unavailable')
+    if (await db.get('SELECT 1 FROM users WHERE linuxdo_id = ? AND disabled_at IS NOT NULL', [identity.id])) return finish('denied')
+    if (site.siteMode !== 'public' || !auth.signupEnabled) return finish('signup-closed')
+    const key = usernameKey(identity.username)
+    if (!validUsername(identity.username) || !validUsername(key)) return finish('unavailable')
+    if (key === usernameKey(config.adminUsername)) return finish('name-conflict')
+
+    const token = encode(crypto.getRandomValues(new Uint8Array(32)))
+    const created = await db.get(`INSERT INTO linuxdo_registration_states (fingerprint,linuxdo_id,username,username_key,expires_at,bookmark_id)
+      SELECT ?,?,?,?,?,? WHERE ${linuxDoSignupAllowed}
+        AND NOT EXISTS (SELECT 1 FROM users WHERE linuxdo_id = ? OR username_key = ?)
+      RETURNING fingerprint`, [await linuxDoFingerprint('registration', token), identity.id, identity.username, key,
+      Date.now() + LINUXDO_STATE_SECONDS * 1000, bookmarkId, identity.id, key])
+    if (!created) {
+      const current = await getSettings()
+      if (!current.auth.loginEnabled) return finish('unavailable')
+      if (current.site.siteMode !== 'public' || !current.auth.signupEnabled) return finish('signup-closed')
+      const concurrent = await existingLinuxDoAccount(identity.id)
+      if (!concurrent) return finish('name-conflict')
+      await setSession(c, concurrent, concurrent.sessionVersion, linuxDo.secure)
+      return finish('success')
+    }
+    setCookie(c, linuxDoRegistrationCookie, token, { ...linuxDoCookieOptions, maxAge: LINUXDO_STATE_SECONDS })
+    return finish('register')
+  })
+
+  app.post(directRegistrationPath, async c => {
+    const settings = c.get('settings')
+    if (settings.siteMode !== 'public' || settings.registrationDisabled) throw new ApiError('本站暂未开放直接注册', 403)
+    if (c.get('user')) throw new ApiError('当前已登录账号', 409)
+    rateLimit(c, 'registration:direct:ip', 5, 600)
+    const body = await readBody(c)
+    if (Object.keys(body).some(key => key !== 'username' && key !== 'password')) throw new ApiError('注册字段格式不正确')
+    const username = stringField(body.username, '用户名', 40).normalize('NFKC')
+    const key = usernameKey(username)
+    if (!validUsername(username) || !validUsername(key)) throw new ApiError('用户名仅支持字母、数字、中文、下划线、点和短横线，最多 40 个字符')
+    if (key === usernameKey(config.adminUsername)) throw new ApiError('这个用户名已经被占用', 409)
+    const passwordHash = await hashPassword(passwordField(body.password))
+    const now = new Date().toISOString()
+    const account = await db.get<StoredUser>(`INSERT INTO users (id,username,username_key,password_hash,last_login_at,registration_method)
+      SELECT ?,?,?,?,?,'direct' WHERE ${directSignupAllowed}
+        AND NOT EXISTS (SELECT 1 FROM linuxdo_registration_states WHERE username_key = ? AND expires_at > ? AND ${linuxDoSignupAllowed})
+      ON CONFLICT DO NOTHING RETURNING ${userFields}`, [crypto.randomUUID(), username, key, passwordHash, now, key, Date.now()])
+    if (!account) {
+      const current = (await getSettings()).site
+      if (current.siteMode !== 'public' || current.registrationDisabled) throw new ApiError('本站暂未开放直接注册', 403)
+      throw new ApiError('这个用户名已经被占用', 409)
+    }
+    const user = await buildUser(account)
+    await setSession(c, account, account.sessionVersion, config.secureCookies ?? new URL(c.req.url).protocol === 'https:')
+    return c.json({ user }, 201)
+  })
+
+  app.post(linuxDoRegistrationPath, async c => {
+    const auth = c.get('linuxDoSettings')
+    if (!linuxDo || !auth.loginEnabled || !auth.signupEnabled || c.get('settings').siteMode !== 'public') {
+      throw new ApiError('本站暂未开放 Linux DO 注册', 403)
+    }
+    if (c.get('user')) throw new ApiError('当前已登录账号', 409)
+    rateLimit(c, 'registration:linuxdo:ip', 12, 600)
+    const fingerprint = await linuxDoRegistrationFingerprint(c)
+    if (!fingerprint || !await db.get('SELECT 1 FROM linuxdo_registration_states WHERE fingerprint = ? AND expires_at > ?',
+      [fingerprint, Date.now()])) throw new ApiError('Linux DO 注册授权已失效，请重新授权', 401)
+    const body = await readBody(c)
+    if (Object.keys(body).some(key => key !== 'password' && key !== 'registrationId')) throw new ApiError('注册字段格式不正确')
+    // The form ID prevents an old tab from configuring the account of a newer authorization.
+    // Authentication always depends on the independently verified HttpOnly cookie.
+    if (body.registrationId !== fingerprint) throw new ApiError('注册窗口已失效，请重新授权', 409)
+    const passwordHash = await hashPassword(passwordField(body.password))
+    const id = crypto.randomUUID()
+    await db.batch([
+      { sql: `INSERT INTO users (id,username,username_key,password_hash,linuxdo_id,last_login_at,registration_method)
+          SELECT ?,username,username_key,?,linuxdo_id,?,'linuxdo' FROM linuxdo_registration_states
+          WHERE fingerprint = ? AND expires_at > ? AND username_key <> ? AND ${linuxDoSignupAllowed}
+          ON CONFLICT DO NOTHING`,
+      params: [id, passwordHash, new Date().toISOString(), fingerprint, Date.now(), usernameKey(config.adminUsername)] },
+      { sql: 'DELETE FROM linuxdo_registration_states WHERE linuxdo_id = (SELECT linuxdo_id FROM users WHERE id = ?)', params: [id] },
+    ])
+    const account = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ? AND disabled_at IS NULL`, [id])
+    if (!account) {
+      const current = await getSettings()
+      if (!current.auth.loginEnabled || !current.auth.signupEnabled || current.site.siteMode !== 'public') {
+        throw new ApiError('本站暂未开放 Linux DO 注册', 403)
+      }
+      if (await db.get('SELECT 1 FROM linuxdo_registration_states WHERE fingerprint = ? AND expires_at > ?', [fingerprint, Date.now()])) {
+        throw new ApiError('该 Linux DO 账号或论坛用户名已被使用，请重新登录', 409)
+      }
+      throw new ApiError('Linux DO 注册授权已失效，请重新授权', 401)
+    }
+    deleteCookie(c, linuxDoRegistrationCookie, linuxDoCookieOptions)
+    const user = await buildUser(account)
     await setSession(c, account, account.sessionVersion, linuxDo.secure)
-    return finish('success')
+    return c.json({ user }, 201)
   })
 
   app.post('/api/auth/logout', async c => {
@@ -870,6 +998,11 @@ export function createApp(db: Database, config: AppConfig) {
       { sql: 'DELETE FROM revoked_sessions WHERE expires_at <= ?', params: [Date.now()] },
       { sql: 'INSERT INTO revoked_sessions (fingerprint,expires_at) VALUES (?,?) ON CONFLICT(fingerprint) DO NOTHING', params: [session.fingerprint, session.expiresAt] },
     ])
+    const registration = await linuxDoRegistrationFingerprint(c)
+    if (registration) {
+      await db.run('DELETE FROM linuxdo_registration_states WHERE fingerprint = ?', [registration])
+      deleteCookie(c, linuxDoRegistrationCookie, linuxDoCookieOptions)
+    }
     deleteCookie(c, COOKIE_NAME, { path: '/', secure: config.secureCookies ?? new URL(c.req.url).protocol === 'https:', sameSite: 'Lax' })
     return c.json({ ok: true })
   })
@@ -899,14 +1032,15 @@ export function createApp(db: Database, config: AppConfig) {
     const saved = await db.get<{ bookmarkId: string }>(`INSERT INTO user_favorites (user_id,bookmark_id)
       SELECT ?,id FROM bookmarks WHERE id = ? AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL))
         AND (? OR EXISTS (SELECT 1 FROM user_favorites WHERE user_id = ? AND bookmark_id = bookmarks.id)
-          OR (SELECT COUNT(*) FROM user_favorites WHERE user_id = ?) < ${levelLimitSql('favorites')})
+          OR COALESCE((SELECT COUNT(*) FROM user_favorites WHERE user_id = ?) < ${levelLimitSql('favorites')}, 1))
       ON CONFLICT(user_id,bookmark_id) DO UPDATE SET bookmark_id = excluded.bookmark_id
       RETURNING bookmark_id AS bookmarkId`, [user.id, bookmarkId, user.id, user.id, unlimited, user.id, user.id, user.id])
     if (!saved) {
       if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ? AND disabled_at IS NULL', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
       if (!await db.get('SELECT id FROM bookmarks WHERE id = ?', [bookmarkId])) throw new ApiError('这个书签不存在', 404)
-      const progress = await getLevelProgress(db, user.id)
-      throw new ApiError(`个人收藏已达当前等级的 ${levelLimits[progress?.level ?? 0].favorites} 个上限，请先取消收藏或升级`, 409)
+      const quota = await db.get<{ max: number }>(`SELECT ${levelLimitSql('favorites')} AS max`, [user.id])
+      if (quota?.max === 0) throw new ApiError('当前等级未开放个人收藏', 409)
+      throw new ApiError(`个人收藏已达当前等级的 ${quota?.max ?? 0} 个上限，请先取消收藏或升级`, 409)
     }
     return c.json({ bookmarkId, favorited: true })
   })
@@ -914,16 +1048,35 @@ export function createApp(db: Database, config: AppConfig) {
   app.patch('/api/me/preferences', requireUser, async c => {
     const user = c.get('user')!
     const body = await readBody(c)
-    if (Object.keys(body).length !== 1 || !Array.isArray(body.blockedTagIds) || body.blockedTagIds.length > 1000
-      || body.blockedTagIds.some(id => typeof id !== 'string' || !id || id.length > 100)) throw new ApiError('请选择有效的屏蔽标签')
-    const ids = [...new Set(body.blockedTagIds as string[])]
-    const available = new Set((await preferences(user)).tags.map(tag => tag.id))
-    if (ids.some(id => !available.has(id))) throw new ApiError('选择的标签不存在或不可见')
-    await db.batch([
-      { sql: 'DELETE FROM user_blocked_tags WHERE user_id = ?', params: [user.id] },
-      { sql: `INSERT INTO user_blocked_tags (user_id,tag_id) SELECT ?,value FROM json_each(?)
-        WHERE ? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ?)`, params: [user.id, JSON.stringify(ids), user.id, user.id] },
-    ])
+    const keys = Object.keys(body)
+    if (!keys.length || keys.some(key => !['blockedTagIds', 'nsfwEnabled'].includes(key))) throw new ApiError('个人设置字段格式不正确')
+    if ('nsfwEnabled' in body && typeof body.nsfwEnabled !== 'boolean') throw new ApiError('NSFW 开关格式不正确')
+    let nsfwEnabled = body.nsfwEnabled as boolean | undefined
+    const statements: Statement[] = []
+    if ('blockedTagIds' in body) {
+      if (!Array.isArray(body.blockedTagIds) || body.blockedTagIds.length > MAX_BLOCKED_TAGS + 2
+        || body.blockedTagIds.some(id => typeof id !== 'string' || !id || id.length > 100)) throw new ApiError('请选择有效的屏蔽标签')
+      const ids = [...new Set(body.blockedTagIds as string[])]
+      const current = await preferences(user)
+      const available = new Set(current.tags.map(tag => tag.id))
+      if (ids.some(id => !available.has(id))) throw new ApiError('选择的标签不存在或不可见')
+      const nsfwIds = new Set(current.nsfwTagIds)
+      const ordinaryIds = ids.filter(id => !nsfwIds.has(id))
+      if (ordinaryIds.length > MAX_BLOCKED_TAGS) throw new ApiError('请选择有效的屏蔽标签')
+      if (nsfwEnabled === undefined && nsfwIds.size) nsfwEnabled = ids.length === ordinaryIds.length
+      statements.push(
+        { sql: 'DELETE FROM user_blocked_tags WHERE user_id = ?', params: [user.id] },
+        { sql: `INSERT INTO user_blocked_tags (user_id,tag_id) SELECT ?,value FROM json_each(?)
+          WHERE value NOT IN (SELECT id FROM nsfw_tags) AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ?))`,
+          params: [user.id, JSON.stringify(ordinaryIds), user.id, user.id] },
+      )
+    } else {
+      statements.push({ sql: 'DELETE FROM user_blocked_tags WHERE user_id = ? AND tag_id IN (SELECT id FROM nsfw_tags)', params: [user.id] })
+    }
+    if (nsfwEnabled === true) statements.push({ sql: `INSERT OR IGNORE INTO user_nsfw_opt_ins (user_id)
+      SELECT ? WHERE ? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ?)`, params: [user.id, user.id, user.id] })
+    if (nsfwEnabled === false) statements.push({ sql: 'DELETE FROM user_nsfw_opt_ins WHERE user_id = ?', params: [user.id] })
+    await db.batch(statements)
     return c.json(await preferences(user))
   })
 
@@ -996,10 +1149,12 @@ export function createApp(db: Database, config: AppConfig) {
     if ('siteMode' in body && !['public', 'private'].includes(body.siteMode as string)) throw new ApiError('请选择公开或私人模式')
     if ('cacheSiteIcons' in body && typeof body.cacheSiteIcons !== 'boolean') throw new ApiError('图标缓存开关格式不正确')
     if ('registrationDisabled' in body && typeof body.registrationDisabled !== 'boolean') throw new ApiError('注册开关格式不正确')
-    await db.batch(provided.map(key => ({
+    const statements = provided.map(key => ({
       sql: 'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       params: [siteSettingKeys[key as keyof typeof siteSettingKeys], typeof body[key] === 'boolean' ? body[key] ? '1' : '0' : body[key]],
-    })))
+    }))
+    if (body.siteMode === 'private') statements.push({ sql: 'DELETE FROM linuxdo_registration_states', params: [] })
+    await db.batch(statements)
     return c.json((await getSettings()).site)
   })
 
@@ -1010,10 +1165,12 @@ export function createApp(db: Database, config: AppConfig) {
     if (!provided.length || provided.some(key => !Object.hasOwn(linuxDoSettingKeys, key) || typeof body[key] !== 'boolean')) {
       throw new ApiError('登录与注册开关格式不正确')
     }
-    await db.batch(provided.map(key => ({
+    const statements = provided.map(key => ({
       sql: 'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       params: [linuxDoSettingKeys[key as keyof typeof linuxDoSettingKeys], body[key] ? '1' : '0'],
-    })))
+    }))
+    if (body.loginEnabled === false || body.signupEnabled === false) statements.push({ sql: 'DELETE FROM linuxdo_registration_states', params: [] })
+    await db.batch(statements)
     return c.json((await getSettings()).auth)
   })
 
@@ -1023,20 +1180,23 @@ export function createApp(db: Database, config: AppConfig) {
     const group = stringField(c.req.query('group'), '用户组', 100, false)
     if (levelOfGroup(group) === 4 && !hasPermission(actor, unlimitedQuotaPermission)) throw new ApiError('这个用户组不存在', 404)
     const status = c.req.query('status') ?? ''
+    const registrationMethod = c.req.query('registrationMethod') ?? ''
     const sort = c.req.query('sort') ?? 'name'
     const requestedPage = Number(c.req.query('page') ?? 1)
     if (!Number.isInteger(requestedPage) || requestedPage < 1 || requestedPage > 1_000_000
+      || (registrationMethod && !Object.hasOwn(registrationMethodLabels, registrationMethod))
       || !['', 'active', 'suspended'].includes(status) || !['name', 'recent', 'login'].includes(sort)) throw new ApiError('账号筛选参数不正确')
     const directory = `WITH directory AS (
       SELECT 'owner' AS id, ? AS username, ? AS username_key, 'admin' AS role, NULL AS createdAt,
-        (SELECT value FROM settings WHERE key = 'owner_last_login_at') AS lastLoginAt, NULL AS disabledAt
-      UNION ALL SELECT id,username,username_key,role,created_at,last_login_at,disabled_at FROM users
+        (SELECT value FROM settings WHERE key = 'owner_last_login_at') AS lastLoginAt, NULL AS disabledAt, 'builtin' AS registrationMethod
+      UNION ALL SELECT id,username,username_key,role,created_at,last_login_at,disabled_at,registration_method FROM users
     )`
     const where = `WHERE instr(username_key,?) > 0
       AND (? = '' OR (id = 'owner' AND ? = 'group-admin') OR EXISTS (
         SELECT 1 FROM effective_user_group_members WHERE user_id = directory.id AND group_id = ?
-      )) AND (? = '' OR ((disabledAt IS NULL) = (? = 'active')))`
-    const params = [owner.username, usernameKey(owner.username), query, group, group, group, status, status]
+      )) AND (? = '' OR ((disabledAt IS NULL) = (? = 'active')))${registrationMethod ? ' AND registrationMethod = ?' : ''}`
+    const params = [owner.username, usernameKey(owner.username), query, group, group, group, status, status,
+      ...(registrationMethod ? [registrationMethod] : [])]
     const pageSize = 20
     const [count, summary, groups] = await Promise.all([
       db.get<{ total: number }>(`${directory} SELECT COUNT(*) AS total FROM directory ${where}`, params),
@@ -1047,11 +1207,12 @@ export function createApp(db: Database, config: AppConfig) {
     const page = Math.min(requestedPage, Math.max(1, Math.ceil(total / pageSize)))
     const order = { name: "(id = 'owner') DESC,", recent: 'createdAt DESC,', login: 'lastLoginAt DESC,' }[sort as 'name' | 'recent' | 'login']
     const rows = await db.all<DirectoryUser>(`${directory}
-      SELECT id,username,role,createdAt,lastLoginAt,disabledAt FROM directory ${where}
+      SELECT id,username,role,createdAt,lastLoginAt,disabledAt,registrationMethod FROM directory ${where}
       ORDER BY ${order} username_key,id LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize])
     const users = await Promise.all(rows.map(async row => {
       const user = await buildUser(row)
-      return { ...publicAccount(user, actor), createdAt: row.createdAt, lastLoginAt: row.lastLoginAt, disabledAt: row.disabledAt, manageable: canManageAccount(actor, user) }
+      return { ...publicAccount(user, actor), createdAt: row.createdAt, lastLoginAt: row.lastLoginAt, disabledAt: row.disabledAt,
+        registrationMethod: row.registrationMethod, manageable: canManageAccount(actor, user) }
     }))
     const canCreate = canGrantLevel(actor, groups, 0) || groups.some(group => canAssignGroup(actor, group) && group.permissions.includes(unlimitedQuotaPermission))
     return c.json({ users, groups: groups.filter(group => group.level !== 4 || hasPermission(actor, unlimitedQuotaPermission))
@@ -1102,7 +1263,8 @@ export function createApp(db: Database, config: AppConfig) {
     const id = crypto.randomUUID()
     const passwordHash = await hashPassword(password)
     await saveAccountChanges(c, [
-      { sql: 'INSERT INTO users (id,username,username_key,password_hash,role,can_add_bookmarks) VALUES (?,?,?,?,?,?)', params: [id, username, key, passwordHash, 'user', 0] },
+      { sql: "INSERT INTO users (id,username,username_key,password_hash,role,can_add_bookmarks,registration_method) VALUES (?,?,?,?,'user',0,'admin')",
+        params: [id, username, key, passwordHash] },
       ...groupIds.map(groupId => ({ sql: 'INSERT INTO user_group_members (user_id,group_id) VALUES (?,?)', params: [id, groupId] })),
       accountEvent(c, 'user', 'create', username),
     ])
@@ -1209,9 +1371,9 @@ export function createApp(db: Database, config: AppConfig) {
     const existing = (await listGroups()).find(group => group.id === id)
     if (!existing) throw new ApiError('这个用户组不存在', 404)
     const body = await readBody(c)
-    if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault'].includes(key))) throw new ApiError('没有可更新的用户组字段')
+    if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault', 'quotas'].includes(key))) throw new ApiError('没有可更新的用户组字段')
     const levelGroup = existing.level !== undefined && existing.level < 4
-    if (existing.isSystem && (!levelGroup || Object.keys(body).some(key => key !== 'permissions'))) throw new ApiError('此系统用户组配置不可修改', 403)
+    if (existing.isSystem && (!levelGroup || Object.keys(body).some(key => key !== 'permissions' && key !== 'quotas'))) throw new ApiError('此系统用户组配置不可修改', 403)
     if (!canManageGroup(c.get('user')!, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
     const fields: string[] = []
     const values: unknown[] = []
@@ -1224,6 +1386,31 @@ export function createApp(db: Database, config: AppConfig) {
       if (!permissions.every(permission => hasPermission(c.get('user')!, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
       fields.push('permissions = ?')
       values.push(JSON.stringify(permissions))
+    }
+    if ('quotas' in body) {
+      if (!levelGroup || !existing.quotas) throw new ApiError('只有 0–3 级用户组可设置额度', 400)
+      const quotas = body.quotas as Partial<GroupQuotas> | null
+      if (!quotas || typeof quotas !== 'object' || Array.isArray(quotas) ||
+        !Object.keys(quotas).length || Object.keys(quotas).some(key => !quotaKeys.some(quota => quota === key))) {
+        throw new ApiError('用户组额度格式不正确')
+      }
+      const actor = c.get('user')!
+      const progress = hasPermission(actor, unlimitedQuotaPermission) ? undefined : await getLevelProgress(db, actor.id)
+      const actorQuotas = progress ? (await getLevelQuotas(db))[progress.level] : undefined
+      for (const key of quotaKeys) {
+        if (!Object.hasOwn(quotas, key)) continue
+        const value = quotas[key] ?? null
+        if (value !== null && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)) {
+          throw new ApiError(`${quotaLabels[key]}须为非负整数`)
+        }
+        if (key === 'tags' && (value === null || value > maxBookmarkTags)) {
+          throw new ApiError(`每条书签的标签上限须为 0–${maxBookmarkTags} 的整数`)
+        }
+        if (actorQuotas && value !== existing.quotas[key] && actorQuotas[key] !== null &&
+          (value === null || value > actorQuotas[key])) throw new ApiError('设置的额度不能超过当前账号的额度', 403)
+        fields.push(`${quotaColumns[key]} = ?`)
+        values.push(value)
+      }
     }
     if ('isDefault' in body) {
       if (typeof body.isDefault !== 'boolean') throw new ApiError('默认用户组格式不正确')
@@ -1256,12 +1443,16 @@ export function createApp(db: Database, config: AppConfig) {
   app.get('/api/operations', requirePermission('view_operations'), async c => c.json(await listOperations(db, {
     q: c.req.query('q'), action: c.req.query('action'), actor: c.req.query('actor'), page: c.req.query('page'), pageSize: c.req.query('pageSize'),
   })))
-  app.get('/api/operations/:id', requirePermission('view_operations'), async c => c.json(await operationDetail(db, c.req.param('id')!)))
-  app.post('/api/operations/:id/revert', requirePermission('edit_bookmarks'), async c => c.json(await revertOperation(db, c.req.param('id')!, c.get('user')!)))
+  app.get('/api/operations/:id', requirePermission('view_operations'), async c => {
+    const detail = await operationDetail(db, c.req.param('id')!)
+    return c.json(hasPermission(c.get('user')!, 'revert_bookmarks') ? detail : { ...detail, canRevert: false, revertReason: '当前账户没有回退操作的权限' })
+  })
+  app.post('/api/operations/:id/revert', requirePermission('revert_bookmarks'), async c => c.json(await revertOperation(db, c.req.param('id')!, c.get('user')!)))
 
   app.post('/api/bookmarks/:id/click', async c => {
     rateLimit(c, 'click', 180, 60)
-    const result = await db.get<{ url: string; clicks: number }>('UPDATE bookmarks SET clicks = clicks + 1 WHERE id = ? RETURNING url, clicks', [c.req.param('id')])
+    const result = await db.get<{ url: string; clicks: number }>(`UPDATE bookmarks SET clicks = clicks + 1 WHERE id = ? AND ${hideNsfwBookmark} RETURNING url, clicks`,
+      [c.req.param('id'), c.get('user')?.id ?? null])
     if (!result) throw new ApiError('这个书签不存在', 404)
     return c.json(result)
   })
@@ -1339,13 +1530,14 @@ export function createApp(db: Database, config: AppConfig) {
     const inserted = await db.get(`INSERT INTO bookmark_comments (id,bookmark_id,author_id,author_name,body,created_at)
       SELECT ?,id,?,?,?,? FROM bookmarks WHERE id = ?
         AND (? = 'owner' OR EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL))
-        AND (? OR (SELECT COUNT(*) FROM bookmark_comments WHERE bookmark_id = bookmarks.id AND author_id = ?) < ${levelLimitSql('comments')})
+        AND (? OR COALESCE((SELECT COUNT(*) FROM bookmark_comments WHERE bookmark_id = bookmarks.id AND author_id = ?) < ${levelLimitSql('comments')}, 1))
       RETURNING id`,
     [comment.id, comment.authorId, comment.authorName, comment.body, comment.createdAt, bookmark.id, user.id, user.id, Number(unlimited), user.id, user.id])
     if (!inserted) {
       if (!user.isOwner && !await db.get('SELECT id FROM users WHERE id = ? AND disabled_at IS NULL', [user.id])) throw new ApiError('登录已失效，请重新登录', 401)
       await visibleBookmark(c)
       const quota = await getCommentQuota(db, user.id, bookmark.id, unlimited)
+      if (quota?.limit === 0) throw new ApiError('当前等级未开放评论', 409)
       throw new ApiError(`这条书签已达当前等级的 ${quota?.limit ?? 1} 条评论上限，请先删除自己的评论或升级`, 409)
     }
     return c.json(publicComment(comment, user), 201)
@@ -1383,28 +1575,76 @@ export function createApp(db: Database, config: AppConfig) {
   })
 
   app.post('/api/bookmarks', requireBookmarkCreator, async c => {
+    const user = c.get('user')!
     const body = await readBody(c)
-    if (Object.hasOwn(body, 'iconUrl') && !hasPermission(c.get('user')!, 'edit_bookmarks')) throw new ApiError('当前账户没有设置自定义图标的权限', 403)
+    if (Object.hasOwn(body, 'iconUrl') && !hasPermission(user, 'edit_bookmark_icon')) throw new ApiError('当前账户没有设置自定义图标的权限', 403)
     const { title, url, description, categoryId, categoryIds } = await validateBookmark(body)
     const iconUrl = bookmarkIconUrl(body.iconUrl)
     const tags = tagInputs(body.tags)
     if (await db.get('SELECT id FROM bookmarks WHERE url = ?', [url])) throw new ApiError('这个网站已经在书签里了', 409)
     const id = crypto.randomUUID()
-    await auditedMutation(db, 'create', c.get('user')!, { bookmarkIds: [id] }, [
-      { sql: 'INSERT INTO bookmarks (id,title,url,description,category_id,created_by,icon_url) VALUES (?,?,?,?,?,?,?)', params: [id, title, url, description, categoryId, c.get('user')!.username, iconUrl] },
-      ...categoryStatements('bookmark', id, categoryIds),
-      ...createTagStatements(tags), assignTagStatement('bookmark', [id], tags),
-    ])
+    try {
+      await auditedMutation(db, 'create', user, { bookmarkIds: [id] }, [
+        // The audit transaction has already counted this publish before checking the limit.
+        { sql: `INSERT INTO operation_guards (id,valid) SELECT ?, ? OR
+          COALESCE((${directPublishesSql}) <= ${levelLimitSql('bookmarks')}, 1)`,
+          params: [id, Number(hasPermission(user, unlimitedQuotaPermission)), user.id, user.id] },
+        { sql: 'INSERT INTO bookmarks (id,title,url,description,category_id,created_by,icon_url) VALUES (?,?,?,?,?,?,?)', params: [id, title, url, description, categoryId, user.username, iconUrl] },
+        ...categoryStatements('bookmark', id, categoryIds),
+        ...createTagStatements(tags), assignTagStatement('bookmark', [id], tags),
+        { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [id] },
+      ])
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('AUDIT_REVERT_CONFLICT')) throw error
+      const quota = await db.get<{ max: number }>(`SELECT ${levelLimitSql('bookmarks')} AS max`, [user.id])
+      throw new ApiError(`累计直接发布已达当前等级的 ${quota?.max ?? 0} 个书签上限，仍可提交书签供审核`, 409)
+    }
     return c.json({ bookmark: await findBookmark(id) }, 201)
   })
 
-  app.post('/api/bookmarks/batch-tags', requirePermission('manage_tags'), async c => {
+  async function saveBookmarkEdits(action: 'edit' | 'batch_tags', user: User, ids: string[], statements: Statement[], addedTags: TagInput[]) {
+    if (!addedTags.length) return auditedMutation(db, action, user, { bookmarkIds: ids }, statements)
+    const tags = createTagStatements(addedTags)
+    const assignTags = assignTagStatement('bookmark', ids, addedTags)
+    if (hasPermission(user, unlimitedQuotaPermission)) {
+      return auditedMutation(db, action, user, { bookmarkIds: ids }, [...statements, ...tags, assignTags])
+    }
+
+    // Measure newly linked tags after removals, inside the same transaction as the write.
+    const guard = crypto.randomUUID()
+    try {
+      return await auditedMutation(db, action, user, { bookmarkIds: ids }, [
+        ...statements, ...tags,
+        { sql: `WITH additions AS (
+            SELECT selected.value AS bookmark_id,COUNT(*) AS amount FROM json_each(?) selected CROSS JOIN tags
+            WHERE tags.normalized_name IN (SELECT value FROM json_each(?))
+              AND NOT EXISTS (SELECT 1 FROM bookmark_tags WHERE bookmark_id = selected.value AND tag_id = tags.id)
+            GROUP BY selected.value
+          )
+          INSERT INTO operation_guards (id,valid) SELECT ?, NOT EXISTS (
+            SELECT 1 FROM additions WHERE amount + (SELECT COUNT(*) FROM bookmark_tags WHERE bookmark_id = additions.bookmark_id)
+              > NULLIF(${levelLimitSql('tags')}, ${maxBookmarkTags})
+          )`,
+        params: [JSON.stringify(ids), JSON.stringify(addedTags.map(tag => tag.normalizedName)), guard, user.id] },
+        assignTags,
+        { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [guard] },
+      ])
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes('AUDIT_REVERT_CONFLICT')) throw error
+      const quota = await db.get<{ max: number }>(`SELECT ${levelLimitSql('tags')} AS max`, [user.id])
+      throw new ApiError(`添加标签后，每条书签最多可有 ${quota?.max ?? maxBookmarkTags} 个标签（当前等级上限）`, 409)
+    }
+  }
+
+  app.post('/api/bookmarks/batch-tags', requireUser, async c => {
     const body = await readBody(c)
     if (!Array.isArray(body.bookmarkIds) || !body.bookmarkIds.length || body.bookmarkIds.length > 200
       || body.bookmarkIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 100)) {
       throw new ApiError('请一次选择 1–200 个书签')
     }
     if (body.mode !== 'add' && body.mode !== 'remove') throw new ApiError('请选择添加或移除标签')
+    const permission = body.mode === 'add' ? 'add_bookmark_tags' : 'remove_bookmark_tags'
+    if (!hasPermission(c.get('user')!, permission)) throw new ApiError(`当前账户没有${permissionLabels[permission]}的权限`, 403)
     const tags = tagInputs(body.tags)
     if (!tags.length) throw new ApiError('请至少选择一个标签')
     const ids = [...new Set(body.bookmarkIds as string[])]
@@ -1413,14 +1653,9 @@ export function createApp(db: Database, config: AppConfig) {
     const bookmarks = await withTags(selected, 'bookmark')
     if (body.mode === 'add' && bookmarks.some(bookmark => new Set([
       ...bookmark.tags.map(tag => tagName(tag.name).normalizedName), ...tags.map(tag => tag.normalizedName),
-    ]).size > 12)) throw new ApiError('添加后部分书签将超过 12 个标签，请减少标签或选择的书签')
-    await auditedMutation(db, 'batch_tags', c.get('user')!, { bookmarkIds: ids }, body.mode === 'add' ? [
-      ...createTagStatements(tags), assignTagStatement('bookmark', ids, tags),
-    ] : [{
-      sql: `DELETE FROM bookmark_tags WHERE bookmark_id IN (SELECT value FROM json_each(?))
-        AND tag_id IN (SELECT id FROM tags WHERE normalized_name IN (SELECT value FROM json_each(?)))`,
-      params: [JSON.stringify(ids), JSON.stringify(tags.map(tag => tag.normalizedName))],
-    }])
+    ]).size > maxBookmarkTags)) throw new ApiError(`添加后部分书签将超过 ${maxBookmarkTags} 个标签，请减少标签或选择的书签`)
+    await saveBookmarkEdits('batch_tags', c.get('user')!, ids,
+      body.mode === 'remove' ? [removeBookmarkTags(ids, tags)] : [], body.mode === 'add' ? tags : [])
     const updated = await withTags(selected, 'bookmark')
     return c.json({ bookmarks: updated.map(asBookmark), tags: await listTags(true) })
   })
@@ -1430,17 +1665,23 @@ export function createApp(db: Database, config: AppConfig) {
     const body = await readBody(c)
     const keys = Object.keys(body)
     const pinOnly = Object.hasOwn(body, 'pinned') && keys.every(key => ['pinned', 'categoryId'].includes(key))
-    const accepted = ['title', 'url', 'description', 'categoryId', 'categoryIds', 'pinned', 'tags', 'iconUrl']
+    const user = c.get('user')!
     if (!keys.length) throw new ApiError('没有可更新的书签字段')
-    if (pinOnly) {
-      const user = c.get('user')!
-      const categoryPin = Object.hasOwn(body, 'categoryId')
-      if (categoryPin ? !user.canPinCategoryBookmarks && !hasPermission(user, 'pin_category_bookmarks') : !user.canPinAllBookmarks && !hasPermission(user, 'pin_all_bookmarks')) {
-        throw new ApiError(`当前账户没有置顶${categoryPin ? '文件夹' : '全部'}书签的权限`, 403)
+    const requireEdit = (permission: PermissionKey) => {
+      if (!hasPermission(user, permission)) throw new ApiError(`当前账户没有${permissionLabels[permission]}的权限`, 403)
+    }
+    if ('pinned' in body) requireEdit(pinOnly && 'categoryId' in body ? 'pin_category_bookmarks' : 'pin_all_bookmarks')
+    if (!pinOnly) {
+      if (!bookmarkEditPermissions.some(permission => hasPermission(user, permission))) throw new ApiError('当前账户没有编辑书签的权限', 403)
+      for (const key of keys) {
+        if (Object.hasOwn(bookmarkFieldPermissions, key)) requireEdit(bookmarkFieldPermissions[key as keyof typeof bookmarkFieldPermissions])
+        else if (key === 'addTags') requireEdit('add_bookmark_tags')
+        else if (key === 'removeTags') requireEdit('remove_bookmark_tags')
+        else if (key === 'tags') {
+          if (!hasPermission(user, 'add_bookmark_tags')) requireEdit('remove_bookmark_tags')
+        } else if (key !== 'pinned') throw new ApiError('没有可更新的书签字段')
       }
     }
-    if (!pinOnly && !hasPermission(c.get('user')!, 'edit_bookmarks')) throw new ApiError('当前账户没有编辑书签的权限', 403)
-    if (keys.some(key => !accepted.includes(key))) throw new ApiError('没有可更新的书签字段')
     const existing = await findBookmark(id)
     if (pinOnly) {
       if (typeof body.pinned !== 'boolean') throw new ApiError('置顶状态格式不正确')
@@ -1455,7 +1696,20 @@ export function createApp(db: Database, config: AppConfig) {
     }
     if ('pinned' in body && typeof body.pinned !== 'boolean') throw new ApiError('置顶状态格式不正确')
     const value = await validateBookmark({ ...existing, ...body, ...('categoryId' in body && !('categoryIds' in body) ? { categoryIds: [body.categoryId] } : {}) })
-    const tags = 'tags' in body ? tagInputs(body.tags) : undefined
+    let addedTags = tagInputs(body.addTags)
+    let removedTags = tagInputs(body.removeTags)
+    if ('tags' in body) {
+      if ('addTags' in body || 'removeTags' in body) throw new ApiError('请选择一种标签更新方式')
+      const previous = existing.tags.map(tag => tagName(tag.name))
+      const requested = tagInputs(body.tags)
+      addedTags = requested.filter(tag => !previous.some(old => old.normalizedName === tag.normalizedName))
+      removedTags = previous.filter(tag => !requested.some(next => next.normalizedName === tag.normalizedName))
+      if (addedTags.length) requireEdit('add_bookmark_tags')
+      if (removedTags.length) requireEdit('remove_bookmark_tags')
+    }
+    if (addedTags.some(tag => removedTags.some(removed => removed.normalizedName === tag.normalizedName))) {
+      throw new ApiError('同一个标签不能同时添加和移除')
+    }
     if ('url' in body && await db.get('SELECT id FROM bookmarks WHERE url = ? AND id != ?', [value.url, id])) throw new ApiError('这个网站已经在书签里了', 409)
     const fields: string[] = []
     const values: unknown[] = []
@@ -1465,15 +1719,11 @@ export function createApp(db: Database, config: AppConfig) {
     if ('categoryIds' in body || 'categoryId' in body) { fields.push('category_id = ?'); values.push(value.categoryId) }
     if ('pinned' in body) { fields.push('pinned = ?'); values.push(body.pinned ? 1 : 0) }
     if (body.iconUrl !== undefined) { fields.push('icon_url = ?'); values.push(bookmarkIconUrl(body.iconUrl)) }
-    await auditedMutation(db, 'edit', c.get('user')!, { bookmarkIds: [id] }, [
+    await saveBookmarkEdits('edit', user, [id], [
       ...(fields.length ? [{ sql: `UPDATE bookmarks SET ${fields.join(', ')} WHERE id = ?`, params: [...values, id] }] : []),
       ...('categoryIds' in body || 'categoryId' in body ? categoryStatements('bookmark', id, value.categoryIds) : []),
-      ...(tags === undefined ? [] : [
-        ...createTagStatements(tags),
-        { sql: 'DELETE FROM bookmark_tags WHERE bookmark_id = ?', params: [id] },
-        assignTagStatement('bookmark', [id], tags),
-      ]),
-    ])
+      ...(removedTags.length ? [removeBookmarkTags([id], removedTags)] : []),
+    ], addedTags)
     return c.json({ bookmark: await findBookmark(id) })
   })
 
@@ -1712,7 +1962,7 @@ export function createApp(db: Database, config: AppConfig) {
     c.header('Cache-Control', 'no-store')
     if (error instanceof RateLimitError) c.header('Retry-After', String(error.retryAfter))
     if (error instanceof ApiError) return c.json({ error: error.message }, error.status)
-    if (error.message.includes('BOOKMARK_TAG_LIMIT')) return c.json({ error: '每个书签最多 12 个标签' }, 400)
+    if (error.message.includes('BOOKMARK_TAG_LIMIT')) return c.json({ error: `每个书签最多 ${maxBookmarkTags} 个标签` }, 400)
     if (error.message.includes('UNIQUE constraint failed')) return c.json({ error: '这条记录已经存在，请刷新后重试' }, 409)
     console.error('[bookmark-s] API error:', error)
     return c.json({ error: '服务暂时出了点问题，请稍后重试' }, 500)

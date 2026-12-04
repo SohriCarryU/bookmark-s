@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createApp } from './app.js'
 import { createSqliteDatabase } from './sqlite.js'
-import type { LevelProgress } from '../shared/user-levels.js'
+import { levelLimits, maxBookmarkTags, type LevelProgress } from '../shared/user-levels.js'
 import { unlimitedQuotaPermission } from '../shared/permissions.js'
 
 const config = {
@@ -51,7 +51,8 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   const comment = (bookmarkId: string, body: string) => request(`/bookmarks/${bookmarkId}/comments`, 'POST', { body }, author)
   const commentsPath = '/bookmarks/github/comments'
   assert.equal((await request('/me/level')).status, 401)
-  assert.deepEqual(await progress(), { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount: 0 })
+  const quotasByLevel = levelLimits.map(limits => ({ ...limits, bookmarks: null, tags: maxBookmarkTags }))
+  assert.deepEqual(await progress(), { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount: 0, publishedBookmarks: 0, quotasByLevel })
   await checkGroups(0)
   const competing = await Promise.all([comment('github', 'First comment'), comment('github', 'Another comment')])
   assert.deepEqual(competing.map(result => result.status).sort(), [201, 409])
@@ -121,7 +122,7 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
     if (index === 6) app = createApp(db, config) // Keep the production hourly submission limit in place.
     await approveSite(index, author)
   }
-  assert.deepEqual(await progress(), { level: 3, approvedSites: 10, commentLikes: 12, favoriteCount: 11 })
+  assert.deepEqual(await progress(), { level: 3, approvedSites: 10, commentLikes: 12, favoriteCount: 11, publishedBookmarks: 0, quotasByLevel })
   await checkGroups(3)
   const upgrades = await db.all<{ target: string }>("SELECT target_name AS target FROM account_admin_events WHERE action = 'level_upgrade' ORDER BY rowid")
   assert.deepEqual(upgrades.map(event => event.target), ['author → 1 级', 'author → 2 级', 'author → 3 级'])

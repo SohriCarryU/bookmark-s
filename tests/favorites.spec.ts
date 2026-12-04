@@ -179,11 +179,12 @@ test.describe('persisted personal favorites', () => {
     await page.getByRole('textbox', { name: '搜索书签' }).fill('Manage Alpha');
     await page.locator('.tag-options').getByRole('button', { name: /^#E2E Favorites/ }).click();
     await page.getByRole('button', { name: '最近添加', exact: true }).click();
-    await page.getByRole('combobox', { name: '每页显示' }).selectOption('20');
+    await page.getByRole('combobox', { name: '每页显示' }).click();
+    await page.getByRole('listbox', { name: '每页显示' }).getByRole('option', { name: '20 个', exact: true }).click();
     await page.reload();
     await expect(page.locator('.bookmark-card h3')).toHaveText([alpha.title]);
     await expect(personalNav(page)).toHaveAttribute('aria-current', 'page');
-    await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveValue('20');
+    await expect(page.getByRole('combobox', { name: '每页显示' })).toHaveText('20 个');
     await expect(page.getByRole('button', { name: '最近添加', exact: true })).toHaveAttribute('aria-pressed', 'true');
     expect(new URL(page.url()).searchParams.getAll('tag')).toEqual([alpha.tags[0].id]);
     await page.getByRole('button', { name: /^全部书签/ }).click();

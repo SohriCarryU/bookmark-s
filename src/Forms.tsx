@@ -8,6 +8,7 @@ import {
   Save,
   Send,
 } from "lucide-react";
+import { bookmarkFieldPermissions, type PermissionKey } from "../shared/permissions";
 import { customSiteIconUrl } from "../shared/site-icons";
 import { api, messageOf } from "./api";
 import Modal from "./Modal";
@@ -25,6 +26,8 @@ export function BookmarkModal({
   tags,
   defaultCategory,
   canManageIcons = false,
+  editPermissions = [],
+  bookmarkTagLimit,
   onClose,
   onSaved,
 }: {
@@ -32,6 +35,8 @@ export function BookmarkModal({
   tags: Tag[];
   defaultCategory?: string;
   canManageIcons?: boolean;
+  editPermissions?: PermissionKey[];
+  bookmarkTagLimit?: number;
   onClose: () => void;
   onSaved: (bookmark?: Bookmark) => void;
 } & (
@@ -43,7 +48,13 @@ export function BookmarkModal({
   const isShare = kind === "share";
   const isReview = kind === "review";
   const initial = isReview ? submission : bookmark;
-  const canEditIcon = canManageIcons && !isShare;
+  const editing = kind === "bookmark" && !!bookmark;
+  const canEdit = (key: keyof typeof bookmarkFieldPermissions) =>
+    !editing || editPermissions.includes(bookmarkFieldPermissions[key]);
+  const canEditIcon = canManageIcons && !isShare && canEdit("iconUrl");
+  const canAddTags = !editing || editPermissions.includes("add_bookmark_tags");
+  const canRemoveTags = !editing || editPermissions.includes("remove_bookmark_tags");
+  const originalTags = initial?.tags?.map((tag) => tag.name) ?? [];
   const iconInputId = useId();
   const [iconUrlDraft, setIconUrlDraft] = useState(bookmark?.iconUrl ?? "");
   const [iconError, setIconError] = useState("");
@@ -65,25 +76,39 @@ export function BookmarkModal({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    if (!selectedCategoryIds.length) {
+    if (canEdit("categoryIds") && !selectedCategoryIds.length) {
       setError("请至少选择一个文件夹。");
       return;
     }
     const fields = new FormData(event.currentTarget);
     let tagNames: string[];
     try {
-      tagNames = collectTagNames(selectedTags, tagDraft);
+      tagNames = collectTagNames(selectedTags, canAddTags ? tagDraft : "");
     } catch (error) {
       setError(messageOf(error));
       return;
     }
-    const payload: BookmarkInput = {
-      title: String(fields.get("title")).trim(),
-      url: String(fields.get("url")).trim(),
-      description: String(fields.get("description")).trim(),
-      categoryIds: selectedCategoryIds,
-      tags: tagNames,
-    };
+    const payload: Partial<BookmarkInput> & { addTags?: string[]; removeTags?: string[] } = {};
+    for (const key of ["title", "url", "description"] as const) {
+      if (!canEdit(key)) continue;
+      const value = String(fields.get(key)).trim();
+      if (!editing || value !== initial?.[key]) payload[key] = value;
+    }
+    const originalFolders = bookmark?.categoryIds ?? (bookmark ? [bookmark.categoryId] : []);
+    if (canEdit("categoryIds") && (!editing || originalFolders.length !== selectedCategoryIds.length ||
+      originalFolders.some((id) => !selectedCategoryIds.includes(id)))) {
+      payload.categoryIds = selectedCategoryIds;
+    }
+    if (editing) {
+      const wasSelected = new Set(originalTags.map((tag) => tag.toLowerCase()));
+      const isSelected = new Set(tagNames.map((tag) => tag.toLowerCase()));
+      const added = tagNames.filter((tag) => !wasSelected.has(tag.toLowerCase()));
+      const removed = originalTags.filter((tag) => !isSelected.has(tag.toLowerCase()));
+      if (canAddTags && added.length) payload.addTags = added;
+      if (canRemoveTags && removed.length) payload.removeTags = removed;
+    } else {
+      payload.tags = tagNames;
+    }
     if (canEditIcon) {
       const hasIconUrl = !!iconUrlDraft.trim();
       const iconUrl = hasIconUrl ? customSiteIconUrl(iconUrlDraft) : undefined;
@@ -91,8 +116,13 @@ export function BookmarkModal({
         setIconError("请填写 HTTPS 公网图片链接，使用默认端口且不要包含用户名或密码。");
         return;
       }
-      payload.iconUrl = iconUrl?.href ?? null;
+      const value = iconUrl?.href ?? null;
+      if (!editing || value !== (bookmark?.iconUrl ?? null)) payload.iconUrl = value;
       setIconError("");
+    }
+    if (editing && !Object.keys(payload).length) {
+      onClose();
+      return;
     }
     setBusy(true);
     setError("");
@@ -131,7 +161,7 @@ export function BookmarkModal({
     >
       <form onSubmit={submit}>
         <div className="modal-body">
-          <label className="form-field">
+          {canEdit("title") && <label className="form-field">
             网站名称
             <input
               data-autofocus
@@ -142,8 +172,8 @@ export function BookmarkModal({
               defaultValue={initial?.title ?? ""}
               placeholder="例如：Figma"
             />
-          </label>
-          <label className="form-field">
+          </label>}
+          {canEdit("url") && <label className="form-field">
             网站链接
             <input
               name="url"
@@ -154,7 +184,7 @@ export function BookmarkModal({
               defaultValue={initial?.url ?? ""}
               placeholder="https://example.com"
             />
-          </label>
+          </label>}
           {canEditIcon && (
             <div className="form-field bookmark-icon-field">
               <div className="bookmark-icon-label">
@@ -205,7 +235,7 @@ export function BookmarkModal({
               )}
             </div>
           )}
-          <fieldset className="bookmark-folder-field" disabled={busy} aria-describedby={`${folderId}-hint`}>
+          {canEdit("categoryIds") && <fieldset className="bookmark-folder-field" disabled={busy} aria-describedby={`${folderId}-hint`}>
             <legend>所属文件夹</legend>
             <p id={`${folderId}-hint`} className="bookmark-folder-hint">
               已选 {selectedCategoryIds.length} 个 · 可多选，内容同步更新，置顶可分别设置。
@@ -227,16 +257,19 @@ export function BookmarkModal({
               ))}
               {!matchingCategories.length && <p className="bookmark-folder-empty">{categories.length ? "没有匹配的文件夹" : "请先创建一个文件夹"}</p>}
             </div>
-          </fieldset>
-          <TagEditor
+          </fieldset>}
+          {(canAddTags || canRemoveTags) && <TagEditor
             value={selectedTags}
             onChange={setSelectedTags}
             draft={tagDraft}
             onDraftChange={setTagDraft}
             suggestions={tags}
             disabled={busy}
-          />
-          <label className="form-field">
+            allowAdd={canAddTags}
+            bookmarkTagLimit={editing ? bookmarkTagLimit : undefined}
+            lockedNames={canRemoveTags ? [] : originalTags}
+          />}
+          {canEdit("description") && <label className="form-field">
             一句话介绍
             <span className="field-hint">选填，让大家知道它为什么值得收藏</span>
             <textarea
@@ -247,7 +280,7 @@ export function BookmarkModal({
               defaultValue={initial?.description ?? ""}
               placeholder="这个网站有什么特别之处？"
             />
-          </label>
+          </label>}
           {isShare && (
             <p className="form-note">
               <Check size={15} />
@@ -271,7 +304,7 @@ export function BookmarkModal({
           </button>
           <button
             className="primary-button"
-            disabled={busy || !categories.length}
+            disabled={busy || (canEdit("categoryIds") && !categories.length)}
           >
             {busy ? (
               <LoaderCircle className="spin" size={16} />

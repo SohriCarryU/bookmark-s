@@ -651,3 +651,101 @@ export const removeRegularGroupMigrationSql = `DELETE FROM user_groups WHERE id 
 
 INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0022_remove_regular_group','1');
 `
+
+// Keep migrations/0023_nsfw_preferences.sql in sync.
+export const nsfwPreferencesMigrationSql = `CREATE TABLE IF NOT EXISTS user_nsfw_opt_ins (
+  user_id TEXT PRIMARY KEY NOT NULL
+);
+
+CREATE VIEW IF NOT EXISTS nsfw_tags AS
+SELECT id FROM tags WHERE normalized_name IN ('nsfw','#nsfw');
+
+CREATE TRIGGER IF NOT EXISTS user_nsfw_on_delete AFTER DELETE ON users
+BEGIN
+  DELETE FROM user_nsfw_opt_ins WHERE user_id = OLD.id;
+END;
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0023_nsfw_preferences','1');
+`
+
+// Keep migrations/0024_group_permissions_and_quotas.sql in sync.
+export const groupQuotasMigrationSql = `
+ALTER TABLE user_groups ADD COLUMN bookmark_limit INTEGER CHECK (bookmark_limit >= 0);
+ALTER TABLE user_groups ADD COLUMN comment_limit INTEGER CHECK (comment_limit >= 0);
+ALTER TABLE user_groups ADD COLUMN favorite_limit INTEGER CHECK (favorite_limit >= 0);
+
+UPDATE user_groups SET
+  comment_limit = CASE id WHEN 'group-level-0' THEN 1 WHEN 'group-level-1' THEN 2 WHEN 'group-level-2' THEN 3 WHEN 'group-level-3' THEN 4 END,
+  favorite_limit = CASE id WHEN 'group-level-0' THEN 10 WHEN 'group-level-1' THEN 100 WHEN 'group-level-2' THEN 1000 WHEN 'group-level-3' THEN 10000 END
+WHERE id IN ('group-level-0','group-level-1','group-level-2','group-level-3');
+
+-- Retain the batch permissions existing global tag managers already had.
+UPDATE user_groups SET permissions = (
+  SELECT json_group_array(value) FROM (
+    SELECT value FROM json_each(user_groups.permissions)
+    UNION SELECT 'add_bookmark_tags'
+    UNION SELECT 'remove_bookmark_tags'
+  )
+) WHERE CASE WHEN json_valid(permissions) THEN json_type(permissions) = 'array' ELSE 0 END
+  AND EXISTS (SELECT 1 FROM json_each(permissions) WHERE value = 'manage_tags');
+
+CREATE INDEX operations_direct_publish_by_actor ON operations(actor_id) WHERE action = 'create';
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0024_group_permissions_and_quotas','1');
+`
+
+// Keep migrations/0025_bookmark_tag_quotas.sql in sync.
+export const bookmarkTagQuotasMigrationSql = `
+ALTER TABLE user_groups ADD COLUMN tag_limit INTEGER NOT NULL DEFAULT 12 CHECK (tag_limit BETWEEN 0 AND 12);
+
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0025_bookmark_tag_quotas','1');
+`
+
+// Keep migrations/0026_user_registration_method.sql in sync.
+export const registrationMethodsMigrationSql = `
+ALTER TABLE users ADD COLUMN registration_method TEXT NOT NULL DEFAULT 'unknown'
+  CHECK (registration_method IN ('linuxdo','direct','admin','unknown'));
+
+UPDATE users SET registration_method = 'linuxdo' WHERE linuxdo_id IS NOT NULL;
+
+-- Creation events predate stored registration methods and identify accounts by name.
+-- Only match a creation event recorded with the current account, even if a name was reused.
+WITH managed_creations AS (
+  SELECT target_name, MAX(created_at) AS created_at
+  FROM account_admin_events WHERE scope = 'user' AND action = 'create'
+  GROUP BY target_name
+)
+UPDATE users SET registration_method = 'admin' FROM managed_creations
+WHERE users.registration_method = 'unknown' AND managed_creations.target_name = users.username
+  AND julianday(managed_creations.created_at) BETWEEN julianday(users.created_at) AND julianday(users.created_at, '+1 minute');
+
+CREATE INDEX users_by_registration_method ON users(registration_method);
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0026_user_registration_method','1');
+`
+
+// Keep migrations/0027_registration_setup.sql in sync.
+export const registrationSetupMigrationSql = `
+CREATE TABLE linuxdo_registration_states (
+  fingerprint TEXT PRIMARY KEY,
+  linuxdo_id TEXT NOT NULL,
+  username TEXT NOT NULL,
+  username_key TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  bookmark_id TEXT
+);
+CREATE INDEX linuxdo_registration_by_expiration ON linuxdo_registration_states(expires_at);
+CREATE INDEX linuxdo_registration_by_identity ON linuxdo_registration_states(linuxdo_id);
+CREATE INDEX linuxdo_registration_by_username ON linuxdo_registration_states(username_key,expires_at);
+
+-- Preserve an existing global closure while introducing independent controls.
+INSERT INTO settings (key,value)
+SELECT 'linuxdo_signup_enabled','0' WHERE EXISTS (
+  SELECT 1 FROM settings WHERE key = 'registration_disabled' AND value = '1'
+)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+
+-- Password registration is new and requires an administrator to enable it.
+INSERT INTO settings (key,value) VALUES ('registration_disabled','1')
+ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+INSERT OR IGNORE INTO settings (key,value) VALUES ('migration_0027_registration_setup','1');
+`

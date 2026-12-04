@@ -82,7 +82,8 @@ function tableExport(table: SchemaEntry, allColumns: ColumnEntry[]) {
   // Credentials, lock leases and schedules must be configured again on the
   // restored installation. Matching the literal prefix avoids LIKE's '_' wildcard.
   const where = table.name.toLowerCase() === 'settings'
-    ? ` WHERE substr(lower("key"), 1, 7) != 'webdav_' AND substr(lower("key"), 1, 3) != 's3_'` : ''
+    ? ` WHERE substr(lower("key"), 1, 7) != 'webdav_' AND substr(lower("key"), 1, 3) != 's3_'`
+    : ['linuxdo_login_states', 'linuxdo_registration_states'].includes(table.name) ? ' WHERE 0' : ''
   return `SELECT ${expression} AS sql FROM ${identifier(table.name)}${where}`
 }
 

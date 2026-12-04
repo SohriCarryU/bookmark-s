@@ -313,7 +313,7 @@ test('member additions and guest recommendations omit administrator-only icon co
     await context.clearCookies();
     await page.goto('/');
     await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
-    await page.getByRole('button', { name: '分享一个好网站', exact: true }).click();
+    await page.getByRole('button', { name: '分享一个书签', exact: true }).click();
     const share = page.getByRole('dialog', { name: '分享一个好网站', exact: true });
     await expect(share.getByLabel('自定义图标地址')).toHaveCount(0);
     await expect(share.locator('[name="iconUrl"]')).toHaveCount(0);

@@ -190,7 +190,7 @@ test('the level page shows quotas and refreshes progress from the sidebar', asyn
   await expect(page.getByRole('dialog')).toBeVisible();
 });
 
-test('the administrator sees level four and can select its user-group permission', async ({ page, context, baseURL }) => {
+test('the administrator sees level four and assigns permissions after creating an empty group', async ({ page, context, baseURL }) => {
   await context.addCookies(fixtureCookies(baseURL));
   await page.goto('/?view=levels');
   await expect(page.locator('.levels-overview')).toContainText('4 级');
@@ -199,7 +199,37 @@ test('the administrator sees level four and can select its user-group permission
   await page.getByRole('button', { name: '用户管理', exact: true }).click();
   await page.getByRole('button', { name: '用户组与权限', exact: true }).click();
   await page.getByRole('button', { name: '创建用户组', exact: true }).click();
-  await expect(page.getByRole('checkbox', { name: '4 级 · 评论和个人收藏不限', exact: true })).toBeEnabled();
+  const creation = page.getByRole('dialog', { name: '创建用户组', exact: true });
+  await expect(creation.getByRole('group')).toHaveCount(0);
+  await expect(creation.getByRole('spinbutton')).toHaveCount(0);
+  await expect(creation.getByRole('checkbox')).toHaveCount(1);
+  const name = 'New permissions group';
+  await creation.getByLabel('用户组名称').fill(name);
+  await creation.getByLabel('说明', { exact: true }).fill('Created before selecting permissions');
+  const creating = page.waitForResponse(response => new URL(response.url()).pathname === '/api/user-groups' && response.request().method() === 'POST');
+  await creation.getByRole('button', { name: '创建用户组', exact: true }).click();
+  const created = await creating;
+  expect(created.status()).toBe(201);
+  const { group } = await created.json();
+  try {
+    expect(created.request().postDataJSON()).not.toHaveProperty('permissions');
+    expect(group.permissions).toEqual([]);
+    await expect(creation).toHaveCount(0);
+    await page.getByRole('button', { name: `编辑 ${name}`, exact: true }).click();
+    const editor = page.getByRole('dialog', { name: `编辑 ${name}`, exact: true });
+    const unlimited = editor.getByRole('checkbox', { name: '4 级 · 使用额度不限', exact: true });
+    await expect(unlimited).toBeEnabled();
+    await expect(unlimited).not.toBeChecked();
+    await editor.getByRole('checkbox', { name: '编辑书签简介', exact: true }).check();
+    const saving = page.waitForResponse(response => new URL(response.url()).pathname === `/api/user-groups/${group.id}` && response.request().method() === 'PATCH');
+    await editor.getByRole('button', { name: '保存用户组', exact: true }).click();
+    const saved = await saving;
+    expect(saved.ok()).toBeTruthy();
+    expect((await saved.json()).group.permissions).toEqual(['edit_bookmark_description']);
+    await expect(editor).toHaveCount(0);
+  } finally {
+    expect((await page.request.delete(`/api/user-groups/${group.id}`)).ok()).toBeTruthy();
+  }
 });
 
 test('user management lists automatic level groups and edits their permissions independently', async ({ page, context, baseURL }) => {
@@ -226,7 +256,7 @@ test('user management lists automatic level groups and edits their permissions i
     await expect(dialog).toHaveCount(0);
 
     await page.getByRole('button', { name: '查看 0 级 的成员', exact: true }).click();
-    await expect(page.getByLabel('筛选用户组')).toHaveValue('group-level-0');
+    await expect(page.getByRole('combobox', { name: '筛选用户组' })).toHaveText('0 级');
     await page.getByRole('button', { name: `管理 ${username}`, exact: true }).click();
     const account = page.getByRole('dialog', { name: username, exact: true });
     await account.getByRole('button', { name: '编辑用户组', exact: true }).click();
@@ -242,7 +272,7 @@ test('recommendation, approval, folder creation and bookmark management work end
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/');
-  await page.getByRole('button', { name: '分享一个好网站', exact: true }).click();
+  await page.getByRole('button', { name: '分享一个书签', exact: true }).click();
   await page.getByLabel('网站名称').fill('E2E 推荐网站');
   await page.getByLabel('网站链接').fill('https://example.org/bookmark-s-recommendation');
   await page.getByLabel('一句话介绍', { exact: false }).fill('来自游客的有用发现');
@@ -330,7 +360,7 @@ test('mobile drawer and share dialog remain accessible without page overflow', a
   await expect(page.locator('.bookmark-card').first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.getByRole('button', { name: '展开导航' }).click();
-  await page.getByRole('button', { name: '分享一个好网站', exact: true }).click();
+  await page.getByRole('button', { name: '分享一个书签', exact: true }).click();
   await expect(page.getByRole('dialog', { name: '分享一个好网站' })).toBeVisible();
   await expect(page.getByLabel('网站名称')).toBeFocused();
   await page.keyboard.press('Escape');
@@ -413,6 +443,43 @@ test('Linux DO returns users to their bookmark and reopens login with a retry me
   await expect(page).toHaveURL((url) => !url.searchParams.has('linuxdo') && !url.searchParams.has('loginBookmark'));
 });
 
+test('a verified Linux DO signup opens the locked registration form even if direct registration is disabled', async ({ page }) => {
+  const username = 'Forum_Reader';
+  const password = 'first-site-password';
+  let registrationPending = true;
+  await page.route('**/api/bootstrap', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    await route.fulfill({ response, json: {
+      ...state, registrationDisabled: true,
+      loginProviders: [{ id: 'linuxdo', name: 'Linux DO' }],
+      linuxDoRegistration: registrationPending ? { id: 'verified-reg-id', username, bookmarkId: 'github' } : undefined,
+      user: registrationPending ? null : { id: 'forum-reader', username, role: 'user', isOwner: false },
+    } });
+  });
+  await page.route('**/api/auth/linuxdo/register', async route => {
+    expect(route.request().postDataJSON()).toEqual({ registrationId: 'verified-reg-id', password });
+    registrationPending = false;
+    await route.fulfill({ status: 201, json: { user: { id: 'forum-reader', username, role: 'user', isOwner: false } } });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/?linuxdo=register&loginBookmark=github');
+  const registration = page.getByRole('dialog', { name: '完成 Linux DO 注册' });
+  await expect(registration).toBeVisible();
+  await page.reload();
+  await expect(registration.getByLabel('用户名', { exact: true })).toHaveValue(username);
+  await expect(registration.getByLabel('用户名', { exact: true })).toHaveAttribute('readonly', '');
+  await expect(registration.getByRole('button', { name: '注册账号', exact: true })).toHaveCount(0);
+  await registration.getByLabel('设置密码', { exact: true }).fill(password);
+  await registration.getByLabel('确认密码', { exact: true }).fill('mismatched-password');
+  await registration.getByRole('button', { name: '注册并登录', exact: true }).click();
+  await expect(registration.getByRole('alert')).toContainText('两次输入的密码不一致');
+  await registration.getByLabel('确认密码', { exact: true }).fill(password);
+  await registration.getByRole('button', { name: '注册并登录', exact: true }).click();
+  await expect(registration).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'GitHub', exact: true })).toBeVisible();
+});
+
 test('site settings manage Linux DO sign-in and signup independently', async ({ page }) => {
   const session = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'bookmark-s-e2e-password' } });
   expect(session.ok()).toBe(true);
@@ -445,35 +512,56 @@ test('site settings manage Linux DO sign-in and signup independently', async ({ 
   }
 });
 
-test('public access settings can block new registrations without switching the site to private', async ({ page, browser }) => {
+test('the direct registration switch controls the guest tab and the registration API', async ({ page, browser }) => {
   const session = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'bookmark-s-e2e-password' } });
   expect(session.ok()).toBe(true);
   const endpoint = '/api/settings';
   const { siteMode, registrationDisabled } = await (await page.request.get(endpoint)).json();
   const access = page.getByRole('region', { name: '访问模式' });
-  const registration = access.getByRole('switch', { name: '禁止新用户注册' });
+  const registration = access.getByRole('switch', { name: '开放直接注册' });
   const openAccess = access.getByRole('button', { name: '访问模式', exact: true });
   try {
-    expect((await page.request.patch(endpoint, { data: { siteMode: 'public', registrationDisabled: false } })).ok()).toBe(true);
+    expect((await page.request.patch(endpoint, { data: { siteMode: 'public', registrationDisabled: true } })).ok()).toBe(true);
     await page.goto('/?view=settings');
     await openAccess.click();
     await expect(registration).not.toBeChecked();
-    await registration.click();
-    await expect(page.getByRole('status')).toContainText('已禁止新用户注册');
-    expect(await (await page.request.get(endpoint)).json()).toMatchObject({ siteMode: 'public', registrationDisabled: true });
-
-    await page.reload();
-    await openAccess.click();
-    await expect(registration).toBeChecked();
-    await page.getByRole('button', { name: '登录与注册' }).click();
-    await expect(page.getByText('「访问模式」已禁止新用户注册。')).toBeVisible();
-
     const guest = await browser.newPage();
+    const username = `direct-reg-${Date.now()}`;
+    const password = 'direct-registration-password';
+    let accountId: string | undefined;
     try {
       await guest.goto(page.url().split('?')[0]);
       await expect(guest.locator('.bookmark-card').first()).toBeVisible();
-      await expect(guest.getByRole('button', { name: '登录', exact: true })).toBeVisible();
-    } finally { await guest.close(); }
+      await guest.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(guest.getByRole('button', { name: '注册账号', exact: true })).toHaveCount(0);
+      expect((await guest.request.post('/api/auth/register', { data: { username, password } })).status()).toBe(403);
+
+      await registration.click();
+      await expect(page.getByRole('status')).toContainText('已开放直接注册');
+      await guest.reload();
+      await guest.getByRole('button', { name: '登录', exact: true }).click();
+      await guest.getByRole('button', { name: '注册账号', exact: true }).click();
+      const signup = guest.getByRole('dialog', { name: '注册收藏馆', exact: true });
+      await signup.getByLabel('用户名', { exact: true }).fill(username);
+      await signup.getByLabel('设置密码', { exact: true }).fill(password);
+      await signup.getByLabel('确认密码', { exact: true }).fill(password);
+      const creating = guest.waitForResponse(response => new URL(response.url()).pathname === '/api/auth/register');
+      await signup.getByRole('button', { name: '注册并登录', exact: true }).click();
+      const created = await creating;
+      expect(created.status()).toBe(201);
+      accountId = (await created.json()).user.id;
+      await expect(guest.getByRole('button', { name: '退出', exact: true })).toBeVisible();
+
+      await registration.click();
+      await expect(page.getByRole('status')).toContainText('已关闭直接注册');
+      await page.reload();
+      await openAccess.click();
+      await expect(registration).not.toBeChecked();
+      expect(await (await page.request.get(endpoint)).json()).toMatchObject({ siteMode: 'public', registrationDisabled: true });
+    } finally {
+      await guest.close();
+      if (accountId) expect((await page.request.delete(`/api/users/${accountId}`)).ok()).toBe(true);
+    }
   } finally {
     expect((await page.request.patch(endpoint, { data: { siteMode, registrationDisabled } })).ok()).toBe(true);
   }

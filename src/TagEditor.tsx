@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { Plus, X } from "lucide-react";
+import { maxBookmarkTags } from "../shared/user-levels";
 import type { Tag } from "./types";
 
 export function collectTagNames(selected: string[], draft: string) {
@@ -14,7 +15,7 @@ export function collectTagNames(selected: string[], draft: string) {
       keys.add(name.toLowerCase());
     }
   }
-  if (names.length > 12) throw new Error("每个书签最多添加 12 个标签");
+  if (names.length > maxBookmarkTags) throw new Error(`每个书签最多添加 ${maxBookmarkTags} 个标签`);
   return names;
 }
 
@@ -25,6 +26,9 @@ export default function TagEditor({
   onDraftChange,
   suggestions,
   disabled = false,
+  allowAdd = true,
+  lockedNames = [],
+  bookmarkTagLimit,
 }: {
   value: string[];
   onChange: (value: string[]) => void;
@@ -32,6 +36,9 @@ export default function TagEditor({
   onDraftChange: (value: string) => void;
   suggestions: Tag[];
   disabled?: boolean;
+  allowAdd?: boolean;
+  lockedNames?: string[];
+  bookmarkTagLimit?: number;
 }) {
   const inputId = useId();
   const [error, setError] = useState("");
@@ -56,12 +63,14 @@ export default function TagEditor({
   }
   return (
     <div className="tag-editor">
-      <label htmlFor={inputId}>
-        标签 <span className="field-hint">选填，可跨文件夹组合查找</span>
+      <label htmlFor={allowAdd ? inputId : undefined}>
+        标签 {allowAdd && <span className="field-hint">选填，可跨文件夹组合查找</span>}
       </label>
       {value.length > 0 && (
         <div className="tag-editor-selected" aria-label="已添加标签">
-          {value.map((name) => (
+          {value.map((name) => lockedNames.includes(name) ? (
+            <span className="tag-editor-chip" key={name}>#{name}</span>
+          ) : (
             <button
               className="tag-editor-chip"
               key={name}
@@ -76,7 +85,7 @@ export default function TagEditor({
           ))}
         </div>
       )}
-      <div className="tag-editor-input-row">
+      {allowAdd && <div className="tag-editor-input-row">
         <input
           id={inputId}
           value={draft}
@@ -108,18 +117,19 @@ export default function TagEditor({
         >
           <Plus size={16} />
         </button>
-      </div>
-      <p className="tag-editor-hint" id={`${inputId}-hint`}>
-        {value.length}/12 个标签 · 每个最多 24 字 · 保存时也会添加输入中的标签
-      </p>
-      {available.length > 0 && (
+      </div>}
+      {allowAdd && <p className="tag-editor-hint" id={`${inputId}-hint`}>
+        {bookmarkTagLimit === undefined ? `${value.length}/${maxBookmarkTags} 个标签` : `${value.length} 个标签 · 添加后最多 ${bookmarkTagLimit} 个`}
+        {" · 每个最多 24 字 · 保存时也会添加输入中的标签"}
+      </p>}
+      {allowAdd && available.length > 0 && (
         <div className="tag-editor-suggestions" aria-label="已有标签建议">
           {available.slice(0, 8).map((tag) => (
             <button
               type="button"
               className="tag-filter-pill"
               key={tag.id}
-              disabled={disabled || value.length >= 12}
+              disabled={disabled || value.length >= maxBookmarkTags}
               onClick={() => {
                 onChange([...value, tag.name]);
                 onDraftChange("");
@@ -132,6 +142,7 @@ export default function TagEditor({
           ))}
         </div>
       )}
+      {!allowAdd && !value.length && <p className="tag-editor-hint">暂无标签</p>}
       {error && (
         <p className="form-error" role="alert" id={`${inputId}-error`}>
           {error}

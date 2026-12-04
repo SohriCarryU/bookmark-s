@@ -1,4 +1,5 @@
 .personalization-username { overflow-wrap: anywhere; color: #698456; }
+.personalization-nsfw { margin-bottom: 16px; }
 .personalization-blocked-summary { padding: 15px 17px; margin-bottom: 20px; background: #f4f7ef; border: 1px solid #e4ebdd; border-radius: 9px; }
 .personalization-summary-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 9px; }
 .personalization-summary-heading p { color: var(--muted); font-size: 13px; line-height: 1.8; margin: 0; }

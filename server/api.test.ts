@@ -504,6 +504,11 @@ test('Cloudflare migration and local initialization produce the same schema and 
   migration.exec(readFileSync(new URL('../migrations/0020_bookmark_recent_visits.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0021_level_groups.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0022_remove_regular_group.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0023_nsfw_preferences.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0024_group_permissions_and_quotas.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0025_bookmark_tag_quotas.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0026_user_registration_method.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0027_registration_setup.sql', import.meta.url), 'utf8'))
   for (const table of ['settings', 'categories', 'submissions', 'bookmarks', 'tags', 'bookmark_tags', 'submission_tags', 'users', 'user_groups', 'user_group_members', 'bookmark_categories', 'submission_categories', 'bookmark_editors', 'user_blocked_tags', 'owner_auth', 'operations', 'operation_changes', 'operation_tag_changes', 'operation_submission_changes', 'bookmark_revisions', 'operation_guards', 'operation_category_changes', 'user_favorites', 'favorite_revert_stash']) {
     assert.deepEqual(await local.all(`PRAGMA table_info(${table})`), migration.prepare(`PRAGMA table_info(${table})`).all())
   }
@@ -518,15 +523,17 @@ test('Cloudflare migration and local initialization produce the same schema and 
     'SELECT * FROM user_levels ORDER BY user_id',
     'SELECT * FROM user_level_progress ORDER BY user_id',
     'SELECT * FROM effective_user_group_members ORDER BY user_id,group_id',
+    'SELECT * FROM user_nsfw_opt_ins ORDER BY user_id',
     'SELECT * FROM revoked_sessions ORDER BY fingerprint',
     'SELECT * FROM linuxdo_login_states ORDER BY fingerprint',
+    'SELECT * FROM linuxdo_registration_states ORDER BY fingerprint',
     'SELECT * FROM bookmark_recent_visits ORDER BY visited_at,bookmark_id',
     'SELECT id,submitter_id FROM submissions ORDER BY id',
     'SELECT * FROM settings ORDER BY key',
     'SELECT * FROM categories ORDER BY id',
     'SELECT id,title,url,description,category_id,clicks,pinned,source_submission_id,created_by,icon_url FROM bookmarks ORDER BY id',
     'SELECT * FROM users ORDER BY id',
-    'SELECT id,name,description,permissions,is_system,is_default FROM user_groups ORDER BY id',
+    'SELECT id,name,description,permissions,is_system,is_default,bookmark_limit,comment_limit,favorite_limit,tag_limit FROM user_groups ORDER BY id',
     'SELECT * FROM user_group_members ORDER BY user_id,group_id',
     'SELECT * FROM bookmark_categories ORDER BY bookmark_id,category_id',
     'SELECT * FROM submission_categories ORDER BY submission_id,category_id',

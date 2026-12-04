@@ -1,15 +1,17 @@
 import { useState } from "react";
 import { Award, Bookmark, Check, Globe2, MessageCircle, RefreshCw, ThumbsUp } from "lucide-react";
-import { levelLimits, levelTasks, type LevelProgress } from "../shared/user-levels";
+import { formatQuota, levelLimits, levelTasks, type LevelProgress } from "../shared/user-levels";
 import "./settings.css";
 import "./levels.css";
 
 const format = new Intl.NumberFormat("zh-CN");
 
-export default function LevelsPage({ progress, onShare, onRefresh }: { progress: LevelProgress; onShare: () => void; onRefresh: () => Promise<void> }) {
+export default function LevelsPage({ progress, canPublish, onShare, onRefresh }: { progress: LevelProgress; canPublish: boolean; onShare: () => void; onRefresh: () => Promise<void> }) {
   const [refreshing, setRefreshing] = useState(false);
-  const { level, approvedSites, commentLikes, favoriteCount } = progress;
-  const limits = level === 4 ? null : levelLimits[level];
+  const { level, approvedSites, commentLikes, favoriteCount, publishedBookmarks = 0 } = progress;
+  const quotasByLevel = progress.quotasByLevel ?? levelLimits.map((entry) => ({ ...entry, bookmarks: null }));
+  const limits = level === 4 ? null : quotasByLevel[level];
+  const favoriteLimit = limits?.favorites ?? null;
   async function refresh() {
     setRefreshing(true);
     try { await onRefresh(); }
@@ -18,13 +20,14 @@ export default function LevelsPage({ progress, onShare, onRefresh }: { progress:
   return <div className="settings-page levels-page">
     <header className="settings-page-heading">
       <span className="settings-heading-icon"><Award size={24} aria-hidden="true" /></span>
-      <div><h1>等级与权限</h1><p>{limits ? "完成升级任务，解锁更多评论和个人收藏额度。" : "当前用户组已授予无限评论和个人收藏额度。"}</p></div>
+      <div><h1>等级与权限</h1><p>{limits ? "查看当前额度和升级进度。" : "当前用户组使用额度不限。"}</p></div>
     </header>
 
     <dl className="levels-overview">
       <div><dt><Award size={16} />当前等级</dt><dd>{level} 级</dd></div>
-      <div><dt><MessageCircle size={16} />每条书签的评论额度</dt><dd>{limits ? `${limits.comments} 条` : "不限"}</dd></div>
-      <div><dt><Bookmark size={16} />个人收藏</dt><dd>{format.format(favoriteCount)} <span>{limits ? `/ ${format.format(limits.favorites)} 个` : "个 · 不限"}</span></dd></div>
+      <div><dt><MessageCircle size={16} />每条书签的评论额度</dt><dd>{formatQuota(limits?.comments ?? null, "条")}</dd></div>
+      <div><dt><Bookmark size={16} />个人收藏</dt><dd>{format.format(favoriteCount)} <span>{favoriteLimit === null ? "个 · 不限" : `/ ${formatQuota(favoriteLimit, "个")}`}</span></dd></div>
+      <div><dt><Globe2 size={16} />累计直接发布书签</dt><dd>{canPublish ? <>{format.format(publishedBookmarks)} <span>/ {formatQuota(limits?.bookmarks ?? null, "个")}</span></> : "未开放"}</dd></div>
     </dl>
 
     {limits && <section className="settings-card levels-tasks" aria-labelledby="levels-progress">
@@ -65,12 +68,12 @@ export default function LevelsPage({ progress, onShare, onRefresh }: { progress:
     <section className="settings-card" aria-labelledby="levels-permissions">
       <div className="levels-section-heading"><h2 id="levels-permissions">各等级额度</h2></div>
       <table className="levels-table">
-        <thead><tr><th scope="col">等级</th><th scope="col">单条书签评论</th><th scope="col">个人收藏</th></tr></thead>
-        <tbody>{levelLimits.map((entry, index) => <tr className={index === level ? "current" : undefined} key={index}>
+        <thead><tr><th scope="col">等级</th><th scope="col">单条书签评论</th><th scope="col">个人收藏</th><th scope="col">累计直接发布</th></tr></thead>
+        <tbody>{quotasByLevel.map((entry, index) => <tr className={index === level ? "current" : undefined} key={index}>
           <th scope="row">{index} 级 {index === level && <span className="settings-badge">当前</span>}</th>
-          <td>{entry.comments} 条</td><td>{format.format(entry.favorites)} 个</td>
+          <td>{formatQuota(entry.comments, "条")}</td><td>{formatQuota(entry.favorites, "个")}</td><td>{formatQuota(entry.bookmarks, "个")}</td>
         </tr>)}
-          {!limits && <tr className="current"><th scope="row">4 级 <span className="settings-badge">当前</span></th><td>不限</td><td>不限</td></tr>}
+          {!limits && <tr className="current"><th scope="row">4 级 <span className="settings-badge">当前</span></th><td>不限</td><td>不限</td><td>不限</td></tr>}
         </tbody>
       </table>
     </section>

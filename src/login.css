@@ -20,6 +20,9 @@
 .login-dialog .login-mark { width: 44px; height: 44px; border-radius: 12px; margin-bottom: 12px; }
 
 .login-content { padding: 24px var(--login-padding) 28px; }
+.login-mode { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; background: #edf2e8; border-radius: 9px; padding: 4px; margin-bottom: 18px; }
+.login-mode button { background: transparent; color: var(--muted); border: 0; border-radius: 6px; padding: 7px; font-size: 13px; }
+.login-mode button[aria-pressed="true"] { background: white; color: #435d3d; font-weight: 600; }
 .login-form .form-field { gap: 7px; margin-bottom: 15px; }
 .login-form .form-field > label { color: #425741; font-weight: 600; }
 .login-input { position: relative; }

@@ -49,9 +49,8 @@ button svg, a svg { flex-shrink: 0; }
 .category-nav-actions .icon-button:hover, .category-nav-actions .icon-button:focus-visible { color: #577d43; background: #e9f0e2; }
 .category-nav-actions .delete-icon:hover { color: #aa6e58; background: #f6ece5; }
 .sidebar-share { background: linear-gradient(135deg, #eef2e8, #e9eee1); margin: auto 2px 22px; border: 1px solid #e0e7d7; border-radius: 12px; padding: 17px 14px 14px; position: relative; }
-.sidebar-share > svg { color: #7f9873; margin-bottom: 5px; }
-.sidebar-share h3 { font-size: 14px; font-weight: 600; margin: 6px 0; }
-.sidebar-share p { color: var(--muted); line-height: 1.8; font-size: 12px; margin: 0 0 12px; }
+.sidebar-share h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; margin: 0 0 12px; }
+.sidebar-share h3 svg { flex-shrink: 0; color: #9caf84; }
 .sidebar-share button { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; border: 1px solid #d4deca; background: #ffffffa0; color: #5b7550; font-size: 13px; font-weight: 500; padding: 9px 6px; border-radius: 7px; }
 .sidebar-share button:hover { background: white; }
 .sidebar-footer { display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: 11px; letter-spacing: 1px; }
@@ -290,7 +289,6 @@ button svg, a svg { flex-shrink: 0; }
 .sidebar-divider { margin: 20px 12px 0; border-top: 1px solid #e4e9dd; }
 .sidebar-bottom { margin-top: auto; padding-top: 50px; }
 .sidebar-share { margin-top: 0; }
-.share-symbol { color: #9caf84; display: inline-block; }
 .open-source-dot, .status-dot { width: 5px; height: 5px; border-radius: 50%; background: #91ad7a; display: inline-block; flex-shrink: 0; }
 .inbox-nav { margin-top: 20px; }
 .inbox-count { background: #718b5e; color: white; font-size: 11px; border-radius: 10px; padding: 2px 6px; margin-left: auto; }
@@ -435,7 +433,6 @@ button svg, a svg { flex-shrink: 0; }
   .sidebar-share, .sidebar-footer { display: block; }
   .sidebar-footer { display: flex; }
   .sidebar-share h3 { font-size: 15px; }
-  .sidebar-share p { font-size: 13px; }
   .sidebar-share button { font-size: 14px; }
   .sidebar-bottom { padding-top: 30px; }
   .mobile-menu-button { display: inline-flex; flex-shrink: 0; }
@@ -541,8 +538,8 @@ button svg, a svg { flex-shrink: 0; }
 .collection-pagination { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px 0 19px; }
 .collection-pagination p, .collection-complete { color: var(--muted); font-size: 12px; margin: 0; }
 .collection-section { scroll-margin-top: 92px; }
-.page-size-control { display: inline-flex; align-items: center; flex-shrink: 0; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.page-size-control select { background: #f7f9f2; border: 1px solid #e0e7d7; border-radius: 7px; color: #596f4b; padding: 7px 5px; font-size: 13px; cursor: pointer; }
+.theme-select.page-size-control { --theme-select-height: 34px; display: inline-flex; flex-direction: row; align-items: center; flex-shrink: 0; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.page-size-control .theme-select-trigger { width: 92px; gap: 6px; padding-inline: 8px; font-size: 13px; background: #fffefa; }
 .pagination-controls, .pagination-item { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
 .pagination-controls { flex-wrap: wrap; }
 .pagination-controls button { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid #e0e7d7; border-radius: 7px; background: #fffefb; color: var(--text-secondary); font-size: 13px; }

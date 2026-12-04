@@ -1,6 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { Database, Statement } from './db.js'
-import { bookmarkCommentsMigrationSql, bookmarkCommentLikesMigrationSql, bookmarkVotesMigrationSql, accountManagementMigrationSql, userLevelsMigrationSql, revokedSessionsMigrationSql, linuxDoLoginMigrationSql, recentVisitsMigrationSql, levelGroupsMigrationSql, removeRegularGroupMigrationSql } from './schema.js'
+import { bookmarkCommentsMigrationSql, bookmarkCommentLikesMigrationSql, bookmarkVotesMigrationSql, accountManagementMigrationSql, userLevelsMigrationSql, revokedSessionsMigrationSql, linuxDoLoginMigrationSql, recentVisitsMigrationSql, levelGroupsMigrationSql, removeRegularGroupMigrationSql, nsfwPreferencesMigrationSql, groupQuotasMigrationSql, bookmarkTagQuotasMigrationSql, registrationMethodsMigrationSql, registrationSetupMigrationSql } from './schema.js'
 import { schemaSql, seedSql, tagsMigrationSql, accountsMigrationSql, sitePermissionsMigrationSql, collectionsMigrationSql, operationsMigrationSql, categoryOperationsMigrationSql, personalFavoritesMigrationSql, bookmarkIconsMigrationSql, userGroupsMigrationSql, scopedPinPermissionsMigrationSql, groupSitePermissionsMigrationSql } from './schema.js'
 
 export function createSqliteDatabase(filename: string): Database & { close(): void } {
@@ -220,6 +220,56 @@ export function createSqliteDatabase(filename: string): Database & { close(): vo
   if (!regularGroupRemoved) {
     try {
       sqlite.exec(`BEGIN IMMEDIATE; ${removeRegularGroupMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const nsfwPreferencesMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0023_nsfw_preferences'").get()
+  if (!nsfwPreferencesMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${nsfwPreferencesMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const groupQuotasMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0024_group_permissions_and_quotas'").get()
+  if (!groupQuotasMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${groupQuotasMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const bookmarkTagQuotasMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0025_bookmark_tag_quotas'").get()
+  if (!bookmarkTagQuotasMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkTagQuotasMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const registrationMethodsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0026_user_registration_method'").get()
+  if (!registrationMethodsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${registrationMethodsMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const registrationSetupMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0027_registration_setup'").get()
+  if (!registrationSetupMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${registrationSetupMigrationSql} COMMIT;`)
     } catch (error) {
       sqlite.exec('ROLLBACK')
       sqlite.close()

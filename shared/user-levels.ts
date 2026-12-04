@@ -19,4 +19,22 @@ export type LevelProgress = {
   approvedSites: number;
   commentLikes: number;
   favoriteCount: number;
+  publishedBookmarks?: number;
+  quotasByLevel?: GroupQuotas[];
+};
+
+export const maxBookmarkTags = 12;
+export const quotaKeys = ["bookmarks", "comments", "favorites", "tags"] as const;
+export type QuotaKey = (typeof quotaKeys)[number];
+export type GroupQuotas = Record<Exclude<QuotaKey, "tags">, number | null> & { tags: number };
+
+export function formatQuota(limit: number | null, unit: "条" | "个") {
+  return limit === null ? "不限" : `${limit.toLocaleString("zh-CN")} ${unit}`;
+}
+
+export const quotaLabels: Record<QuotaKey, string> = {
+  bookmarks: "累计直接发布书签",
+  comments: "每条书签的评论数",
+  favorites: "个人收藏总数",
+  tags: "每条书签的标签上限",
 };

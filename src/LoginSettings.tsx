@@ -6,14 +6,13 @@ import SettingsSection from "./SettingsSection";
 
 const controls = [
   { key: "loginEnabled", label: "Linux DO 登录", hint: "开启后在登录窗口显示 Linux DO 入口。" },
-  { key: "signupEnabled", label: "Linux DO 注册", hint: "公开模式下允许新用户注册，本站用户名使用 Linux DO 论坛中 @ 后面的名字。" },
+  { key: "signupEnabled", label: "Linux DO 注册", hint: "公开模式下，新用户用 Linux DO 论坛中 @ 后面的名字注册，并设置本站密码。" },
 ] as const;
 const unconfigured: LinuxDoSettings = { configured: false, loginEnabled: true, signupEnabled: true };
 
-export default function LoginSettings({ settings = unconfigured, privateSite, registrationDisabled, onChanged, onNotify }: {
+export default function LoginSettings({ settings = unconfigured, privateSite, onChanged, onNotify }: {
   settings?: LinuxDoSettings;
   privateSite: boolean;
-  registrationDisabled: boolean;
   onChanged: () => Promise<void>;
   onNotify: (message: string) => void;
 }) {
@@ -23,7 +22,6 @@ export default function LoginSettings({ settings = unconfigured, privateSite, re
   const [error, setError] = useState("");
   useEffect(() => setSaved(settings), [settings]);
   const registrationHint = privateSite ? "当前为私人模式，新用户暂时无法注册。"
-    : registrationDisabled ? "「访问模式」已禁止新用户注册。"
     : !saved.loginEnabled ? "重新开启 Linux DO 登录后，注册设置才会生效。" : "";
 
   async function toggle({ key, label }: (typeof controls)[number]) {
