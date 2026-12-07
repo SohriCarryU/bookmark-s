@@ -186,7 +186,7 @@ test('the level page displays the configured permission matrix and refreshes pro
   await expect(favorites).toHaveText(['10 个', '100 个', '1,000 个', '10,000 个', '不限']);
   await expect(favorites.first()).toHaveClass('current');
   await expect(matrix.getByRole('row', { name: /^编辑书签名称/ })).toHaveCount(0);
-  await expect(matrix.getByRole('row', { name: '编辑已有书签', exact: true })).toHaveCount(0);
+  await expect(matrix.getByRole('row', { name: /^编辑已有书签/ })).toHaveCount(0);
   await expect(page.getByRole('progressbar', { name: '升到 1 级：书签通过审核' })).toHaveAttribute('value', '2');
   await expect(page.getByRole('progressbar', { name: '升到 3 级：书签通过审核' })).toHaveAttribute('max', '10');
   await expect(page.getByText('累计通过审核 2 条书签', { exact: false })).toBeVisible();
@@ -271,6 +271,9 @@ test('user management lists automatic level groups and edits their permissions i
     const dialog = page.getByRole('dialog', { name: '编辑 1 级' });
     await dialog.getByRole('checkbox', { name: '置顶文件夹书签', exact: true }).check();
     await dialog.getByRole('checkbox', { name: '无需审核添加书签', exact: true }).check();
+    await dialog.getByRole('checkbox', { name: '编辑书签名称', exact: true }).check();
+    await dialog.getByRole('checkbox', { name: '编辑书签简介', exact: true }).check();
+    await dialog.getByRole('checkbox', { name: '查看操作记录', exact: true }).check();
     const unlimited = dialog.getByRole('button', { name: '累计直接发布书签不限', exact: true });
     if (await unlimited.getAttribute('aria-pressed') === 'true') await unlimited.click();
     await dialog.getByRole('spinbutton', { name: '累计直接发布书签', exact: true }).fill('27');
@@ -281,8 +284,12 @@ test('user management lists automatic level groups and edits their permissions i
 
     await page.getByRole('button', { name: '等级与权限', exact: true }).click();
     const matrix = page.getByRole('table', { name: '各等级权限' });
-    await expect(matrix.getByRole('row', { name: /^置顶文件夹书签/ }).getByRole('cell'))
-      .toHaveText(['关闭', '开启', '关闭', '关闭', '关闭']);
+    await expect(matrix.getByRole('rowheader', { name: '编辑已有书签', exact: true })).toHaveCount(0);
+    await expect(matrix.getByRole('rowheader', { name: '操作记录', exact: true })).toHaveCount(0);
+    for (const label of ['编辑书签名称', '编辑书签简介', '查看操作记录', '置顶文件夹书签']) {
+      await expect(matrix.getByRole('row', { name: new RegExp(`^${label}`) }).getByRole('cell'))
+        .toHaveText(['关闭', '开启', '关闭', '关闭', '关闭']);
+    }
     await expect(matrix.getByRole('row', { name: /^无需审核添加书签/ }).getByRole('cell').nth(1)).toHaveText('27 个');
     await page.getByRole('button', { name: '用户管理', exact: true }).click();
     await page.getByRole('button', { name: '用户组与权限', exact: true }).click();

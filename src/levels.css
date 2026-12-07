@@ -32,8 +32,6 @@
 .levels-table thead th.current { background: var(--green); color: #fff; }
 .levels-table .settings-badge { display: block; width: fit-content; margin: 3px auto 0; padding-inline: 4px; white-space: nowrap; }
 .levels-table thead th.current .settings-badge { background: #ffffff24; color: inherit; }
-.levels-table .levels-permission-section > * { background: #f6f7f0; color: var(--text-secondary); padding-block: 8px; font-size: 12px; font-weight: 600; }
-.levels-table .levels-permission-section td.current { background: color-mix(in srgb, var(--green) 20%, var(--green-soft)); }
 .levels-permission-allowed { color: #42633b; }
 .levels-permission-muted { color: var(--muted); }
 @media (min-width: 701px) { .levels-table thead th { top: var(--topbar-height); } }
