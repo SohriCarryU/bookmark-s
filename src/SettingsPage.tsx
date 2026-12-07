@@ -23,6 +23,7 @@ export default function SettingsPage({
   settings,
   linuxDoSettings,
   canManageSettings,
+  canManageRegistration,
   canManageBackups,
   onChanged,
   onNotify,
@@ -30,6 +31,7 @@ export default function SettingsPage({
   settings: SiteSettings;
   linuxDoSettings?: LinuxDoSettings;
   canManageSettings: boolean;
+  canManageRegistration: boolean;
   canManageBackups: boolean;
   onChanged: () => Promise<void>;
   onNotify: (message: string, error?: boolean) => void;
@@ -40,6 +42,8 @@ export default function SettingsPage({
   const [busy, setBusy] = useState<keyof SiteSettings | null>(null);
   const [modeError, setModeError] = useState("");
   const [switchErrors, setSwitchErrors] = useState<Partial<Record<SiteSwitch, string>>>({});
+  const canSwitchToPublic = canManageRegistration || saved.siteMode === "public" || (saved.registrationDisabled &&
+    !(linuxDoSettings?.configured && linuxDoSettings.loginEnabled && linuxDoSettings.signupEnabled));
 
   useEffect(() => {
     setSaved(withDefaults(settings));
@@ -116,7 +120,7 @@ export default function SettingsPage({
           <fieldset className="settings-mode-options" disabled={!!busy}>
             <legend className="sr-only">站点访问模式</legend>
             <label className={`settings-mode-option${mode === "public" ? " selected" : ""}`}>
-              <input type="radio" name={`${id}-mode`} value="public" checked={mode === "public"} onChange={() => setMode("public")} />
+              <input type="radio" name={`${id}-mode`} value="public" checked={mode === "public"} disabled={!canSwitchToPublic} onChange={() => setMode("public")} />
               <Globe2 size={21} aria-hidden="true" />
               <span><strong>公开模式</strong><small>访客、用户和管理员都可以浏览收藏内容。</small></span>
               {mode === "public" && <Check className="settings-mode-check" size={17} aria-hidden="true" />}
@@ -128,17 +132,17 @@ export default function SettingsPage({
               {mode === "private" && <Check className="settings-mode-check" size={17} aria-hidden="true" />}
             </label>
           </fieldset>
-          <p className="settings-help">访客是未登录的访问者。账号和用户组可在「用户管理」中调整。</p>
+          <p className="settings-help">{canSwitchToPublic ? "访客是未登录的访问者。账号和用户组可在「用户管理」中调整。" : "有注册入口已开启，请由管理员切换到公开模式。"}</p>
           {modeError && <p className="form-error" role="alert">{modeError}</p>}
           <div className="settings-form-footer">
-            <button className="primary-button" disabled={!!busy || mode === saved.siteMode}>
+            <button className="primary-button" disabled={!!busy || mode === saved.siteMode || (mode === "public" && !canSwitchToPublic)}>
               {busy === "siteMode" ? <LoaderCircle className="spin" size={15} /> : <Save size={15} />}
               {busy === "siteMode" ? "保存中…" : "保存访问模式"}
             </button>
           </div>
         </form>
       </SettingsSection>
-      <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} onChanged={refreshSession} onNotify={onNotify}>
+      {canManageRegistration && <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} onChanged={refreshSession} onNotify={onNotify}>
         <div className="settings-permission-row">
           <div className="settings-permission-copy">
             <label htmlFor={`${id}-direct-registration`}>开放直接注册</label>
@@ -153,7 +157,7 @@ export default function SettingsPage({
             <span className="settings-switch-thumb" aria-hidden="true" />
           </button>
         </div>
-      </LoginSettings>
+      </LoginSettings>}
       <SettingsSection
         headingId={`${id}-icons-heading`}
         title="网站图标"

@@ -18,11 +18,16 @@ import { createNodeS3Fetcher } from './node-s3-fetch.js'
 import { siteSecurityHeaders, validProductionSecrets } from '../shared/security.js'
 
 const production = process.env.NODE_ENV === 'production'
-const adminPassword = process.env.ADMIN_PASSWORD || (production ? '' : 'bookmark-s-demo')
+const hostname = process.env.HOST || '127.0.0.1'
+const publicOrigin = process.env.PUBLIC_URL
+const loopbackHosts = ['127.0.0.1', 'localhost', '::1', '[::1]']
+const localDevelopment = !production && loopbackHosts.includes(hostname.toLowerCase()) &&
+  (!publicOrigin || loopbackHosts.includes(new URL(publicOrigin).hostname))
+const adminPassword = process.env.ADMIN_PASSWORD || (localDevelopment ? 'bookmark-s-demo' : '')
 const sessionSecret = process.env.SESSION_SECRET || (production ? '' : randomBytes(48).toString('hex'))
 const resolveClientIp = createClientIpResolver(process.env.TRUSTED_PROXIES)
-if (production && !validProductionSecrets(adminPassword, sessionSecret)) {
-  throw new Error('Production requires a unique ADMIN_PASSWORD (10+ characters) and SESSION_SECRET (32+ characters). Replace the example values.')
+if (!localDevelopment && !validProductionSecrets(adminPassword, sessionSecret)) {
+  throw new Error('Production and non-loopback access require a unique ADMIN_PASSWORD (10+ characters) and SESSION_SECRET (32+ characters). Replace the example values.')
 }
 const databasePath = resolve(process.env.DB_PATH || 'data/bookmark-s.sqlite')
 mkdirSync(dirname(databasePath), { recursive: true })
@@ -33,7 +38,7 @@ const app = createApp(db, {
   adminUsername: process.env.ADMIN_USERNAME || 'admin',
   adminPassword,
   sessionSecret,
-  publicOrigin: process.env.PUBLIC_URL,
+  publicOrigin,
   linuxDo: { clientId: process.env.LINUXDO_CLIENT_ID, clientSecret: process.env.LINUXDO_CLIENT_SECRET },
   resolveBookmarkSnapshot: createBookmarkSnapshotResolver(process.env.CF_SCREENSHOT_ACCOUNT_ID, process.env.CF_SCREENSHOT_API_TOKEN),
   secureCookies: process.env.SECURE_COOKIES !== 'false' && (production || process.env.SECURE_COOKIES === 'true'),
@@ -54,10 +59,9 @@ if (production) {
   app.get('*', serveStatic({ path: './dist/index.html' }))
 }
 const port = Number(process.env.PORT || 8787)
-const hostname = process.env.HOST || '127.0.0.1'
 const server = serve({ fetch: app.fetch, port, hostname }, () => {
   console.log(`bookmark-s API ready at http://${hostname}:${port}`)
-  if (!production && !process.env.ADMIN_PASSWORD) console.log('Development account: admin / bookmark-s-demo (set ADMIN_PASSWORD for your own instance).')
+  if (localDevelopment && !process.env.ADMIN_PASSWORD) console.log('Development account: admin / bookmark-s-demo (set ADMIN_PASSWORD for your own instance).')
 })
 let closing = false
 let scheduledBackup: Promise<void> | undefined

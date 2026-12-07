@@ -158,9 +158,10 @@ const siteAndAuthSettingKeys = [...Object.values(siteSettingKeys), ...Object.val
 const publicSite = `(SELECT value FROM settings WHERE key = '${siteSettingKeys.siteMode}') = 'public'`
 const directSignupAllowed = `${publicSite} AND (SELECT value FROM settings WHERE key = '${siteSettingKeys.registrationDisabled}') = '0'`
 const linuxDoLoginAllowed = `NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.loginEnabled}' AND value = '0')`
-const linuxDoSignupAllowed = `${linuxDoLoginAllowed}
-  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.signupEnabled}' AND value = '0')
-  AND ${publicSite}`
+const linuxDoSignupEnabled = `${linuxDoLoginAllowed}
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '${linuxDoSettingKeys.signupEnabled}' AND value = '0')`
+const linuxDoSignupAllowed = `${linuxDoSignupEnabled} AND ${publicSite}`
+const quotaPermissions = { bookmarks: 'add_bookmarks', tags: 'add_bookmark_tags', comments: null, favorites: null } as const
 const directRegistrationPath = '/api/auth/register'
 const guestRoutes = new Set(['/api/bootstrap', '/api/health', '/api/auth/login', '/api/auth/logout', externalLoginStartPath,
   linuxDoCallbackPath, linuxDoRegistrationPath, directRegistrationPath])
@@ -451,14 +452,36 @@ export function createApp(db: Database, config: AppConfig) {
     return group.level === undefined && canManageGroup(actor, group)
   }
 
-  function canManageAccount(actor: User, target: User) {
-    return !target.isOwner && target.id !== actor.id
-      && (actor.isOwner || (target.role !== 'admin' && (target.groups ?? []).every(group => canManageGroup(actor, group))))
+  function accountQuotas(actor: User, groups: UserGroup[]) {
+    const level = actor.groups?.find(group => group.level !== undefined)?.level
+    return level === undefined ? undefined : groups.find(group => group.level === level)?.quotas
   }
 
-  function canGrantLevel(actor: User, groups: UserGroup[], level: EarnedLevel) {
+  function withinQuota(limit: number | null, maximum: number | null) {
+    return maximum === null || (limit !== null && limit <= maximum)
+  }
+
+  function canGrantQuotas(actor: User, groups: UserGroup[], quotas: GroupQuotas | undefined, permissions: readonly PermissionKey[]) {
+    if (hasPermission(actor, unlimitedQuotaPermission)) return true
+    const actorQuotas = accountQuotas(actor, groups)
+    if (!actorQuotas || !quotas) return false
+    return quotaKeys.every(key => {
+      const permission = quotaPermissions[key]
+      return (permission !== null && !permissions.includes(permission)) || withinQuota(quotas[key], actorQuotas[key])
+    })
+  }
+
+  function canManageAccount(actor: User, target: User, groups: UserGroup[]) {
+    if (target.isOwner || target.id === actor.id) return false
+    if (actor.isOwner) return true
+    return target.role !== 'admin' && (target.groups ?? []).every(group => canManageGroup(actor, group))
+      && canGrantQuotas(actor, groups, accountQuotas(target, groups), target.permissions ?? [])
+  }
+
+  function canGrantLevel(actor: User, groups: UserGroup[], level: EarnedLevel, extraPermissions: PermissionKey[] = []) {
     const group = groups.find(group => group.level === level)
-    return actor.isOwner || (!!group && canManageGroup(actor, group))
+    return actor.isOwner || (!!group && canManageGroup(actor, group)
+      && canGrantQuotas(actor, groups, group.quotas, [...group.permissions, ...extraPermissions]))
   }
 
   async function assertAssignableGroups(actor: User, ids: string[], level: EarnedLevel) {
@@ -468,8 +491,9 @@ export function createApp(db: Database, config: AppConfig) {
     if (groups.some(group => !canAssignGroup(actor, group))) {
       throw new ApiError('你没有分配所选用户组的权限', 403)
     }
-    if (!groups.some(group => group.permissions.includes(unlimitedQuotaPermission)) && !canGrantLevel(actor, available, level)) {
-      throw new ApiError('你没有分配该等级组权限的权限', 403)
+    const extraPermissions = groups.flatMap(group => group.permissions)
+    if (!extraPermissions.includes(unlimitedQuotaPermission) && !canGrantLevel(actor, available, level, extraPermissions)) {
+      throw new ApiError('你没有分配该等级组权限或额度的权限', 403)
     }
   }
 
@@ -714,7 +738,9 @@ export function createApp(db: Database, config: AppConfig) {
       if (fetchSite === 'cross-site' || (fetchSite === 'same-site' && !origin)) throw new ApiError('不允许跨站提交', 403)
     }
     const { site: settings, auth } = await getSettings()
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && /^\/api\/(users|user-groups)(\/|$)/.test(c.req.path)) {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) &&
+      (/^\/api\/(users|user-groups)(\/|$)/.test(c.req.path) || /^\/api\/submissions\/[^/]+\/(approve|reject)$/.test(c.req.path) ||
+       ['/api/settings', '/api/settings/auth'].includes(c.req.path))) {
       const revision = await db.get<{ revision: number }>('SELECT COALESCE(MAX(rowid),0) AS revision FROM account_admin_events')
       c.set('accountRevision', revision?.revision ?? 0)
     }
@@ -1187,23 +1213,40 @@ export function createApp(db: Database, config: AppConfig) {
   })
 
   app.patch('/api/settings', requirePermission('manage_settings'), async c => {
+    const actor = c.get('user')!
     const body = await readBody(c)
     const provided = Object.keys(body)
     if (!provided.length || provided.some(key => !Object.hasOwn(siteSettingKeys, key))) throw new ApiError('没有可更新的配置字段')
     if ('siteMode' in body && !['public', 'private'].includes(body.siteMode as string)) throw new ApiError('请选择公开或私人模式')
     if ('cacheSiteIcons' in body && typeof body.cacheSiteIcons !== 'boolean') throw new ApiError('图标缓存开关格式不正确')
     if ('registrationDisabled' in body && typeof body.registrationDisabled !== 'boolean') throw new ApiError('注册开关格式不正确')
-    const statements = provided.map(key => ({
+    if ('registrationDisabled' in body && actor.role !== 'admin') throw new ApiError('只有管理员可以更改注册规则', 403)
+    const statements: Statement[] = provided.map(key => ({
       sql: 'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       params: [siteSettingKeys[key as keyof typeof siteSettingKeys], typeof body[key] === 'boolean' ? body[key] ? '1' : '0' : body[key]],
     }))
     if (body.siteMode === 'private') statements.push({ sql: 'DELETE FROM linuxdo_registration_states', params: [] })
-    await db.batch(statements)
+    if (body.siteMode === 'public' && actor.role !== 'admin') {
+      const current = c.get('settings')
+      const auth = c.get('linuxDoSettings')
+      if (current.siteMode === 'private' && (!current.registrationDisabled || (auth.configured && auth.loginEnabled && auth.signupEnabled))) {
+        throw new ApiError('只有管理员可以在开放注册的情况下切换到公开模式', 403)
+      }
+      const guard = crypto.randomUUID()
+      await saveAccountChanges(c, [
+        { sql: `INSERT INTO operation_guards (id,valid) SELECT ?, ${publicSite} OR (
+          NOT EXISTS (SELECT 1 FROM settings WHERE key = ? AND value = '0') AND (? = 0 OR NOT (${linuxDoSignupEnabled})))`,
+          params: [guard, siteSettingKeys.registrationDisabled, Number(!!linuxDo)] },
+        ...statements,
+        { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [guard] },
+      ])
+    } else await saveAccountChanges(c, statements, { checkRevision: true })
     return c.json((await getSettings()).site)
   })
 
   app.get('/api/settings/auth', requirePermission('manage_settings'), c => c.json(c.get('linuxDoSettings')))
   app.patch('/api/settings/auth', requirePermission('manage_settings'), async c => {
+    if (c.get('user')!.role !== 'admin') throw new ApiError('只有管理员可以更改登录与注册规则', 403)
     const body = await readBody(c)
     const provided = Object.keys(body)
     if (!provided.length || provided.some(key => !Object.hasOwn(linuxDoSettingKeys, key) ||
@@ -1215,7 +1258,7 @@ export function createApp(db: Database, config: AppConfig) {
       params: [linuxDoSettingKeys[key as keyof typeof linuxDoSettingKeys], typeof body[key] === 'boolean' ? (body[key] ? '1' : '0') : body[key]],
     }))
     if (body.loginEnabled === false || body.signupEnabled === false) statements.push({ sql: 'DELETE FROM linuxdo_registration_states', params: [] })
-    await db.batch(statements)
+    await saveAccountChanges(c, statements, { checkRevision: true })
     return c.json((await getSettings()).auth)
   })
 
@@ -1257,7 +1300,7 @@ export function createApp(db: Database, config: AppConfig) {
     const users = await Promise.all(rows.map(async row => {
       const user = await buildUser(row)
       return { ...publicAccount(user, actor), createdAt: row.createdAt, lastLoginAt: row.lastLoginAt, disabledAt: row.disabledAt,
-        registrationMethod: row.registrationMethod, manageable: canManageAccount(actor, user) }
+        registrationMethod: row.registrationMethod, manageable: canManageAccount(actor, user, groups) }
     }))
     const canCreate = canGrantLevel(actor, groups, 0) || groups.some(group => canAssignGroup(actor, group) && group.permissions.includes(unlimitedQuotaPermission))
     return c.json({ users, groups: groups.filter(group => group.level !== 4 || hasPermission(actor, unlimitedQuotaPermission))
@@ -1322,7 +1365,7 @@ export function createApp(db: Database, config: AppConfig) {
     if (id === owner.id || id === actor.id) throw new ApiError('不能在此修改内置管理员或当前账号', 403)
     const existing = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [id])
     if (!existing) throw new ApiError('这个用户不存在', 404)
-    if (!canManageAccount(actor, await buildUser(existing))) throw new ApiError('你没有管理此账号的权限', 403)
+    if (!canManageAccount(actor, await buildUser(existing), await listGroups())) throw new ApiError('你没有管理此账号的权限', 403)
     const body = await readBody(c)
     if (!Object.keys(body).length || Object.keys(body).some(key => !['role', 'groupIds', 'password', 'status', 'revokeSessions'].includes(key))) throw new ApiError('没有可更新的用户字段')
     if ('status' in body && body.status !== 'active' && body.status !== 'suspended') throw new ApiError('请选择有效的账号状态')
@@ -1374,7 +1417,7 @@ export function createApp(db: Database, config: AppConfig) {
     if (id === c.get('user')!.id) throw new ApiError('不能删除当前登录的账户', 403)
     const existing = await db.get<StoredUser>(`SELECT ${userFields} FROM users WHERE id = ?`, [id])
     if (!existing) throw new ApiError('这个用户不存在', 404)
-    if (!canManageAccount(c.get('user')!, await buildUser(existing))) throw new ApiError('你没有管理此账号的权限', 403)
+    if (!canManageAccount(c.get('user')!, await buildUser(existing), await listGroups())) throw new ApiError('你没有管理此账号的权限', 403)
     await saveAccountChanges(c, [
       { sql: 'DELETE FROM users WHERE id = ?', params: [id] },
       accountEvent(c, 'user', 'delete', existing.username),
@@ -1413,35 +1456,39 @@ export function createApp(db: Database, config: AppConfig) {
 
   app.patch('/api/user-groups/:id', requirePermission('manage_groups'), async c => {
     const id = c.req.param('id')!
-    const existing = (await listGroups()).find(group => group.id === id)
+    const actor = c.get('user')!
+    const groups = await listGroups()
+    const existing = groups.find(group => group.id === id)
     if (!existing) throw new ApiError('这个用户组不存在', 404)
     const body = await readBody(c)
     if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault', 'quotas'].includes(key))) throw new ApiError('没有可更新的用户组字段')
     const levelGroup = existing.level !== undefined && existing.level < 4
     if (existing.isSystem && (!levelGroup || Object.keys(body).some(key => key !== 'permissions' && key !== 'quotas'))) throw new ApiError('此系统用户组配置不可修改', 403)
-    if (!canManageGroup(c.get('user')!, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
+    if (!canManageGroup(actor, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
     const fields: string[] = []
     const values: unknown[] = []
+    const unlimited = hasPermission(actor, unlimitedQuotaPermission)
+    const actorQuotas = unlimited ? undefined : accountQuotas(actor, groups)
+    if (!unlimited && !actorQuotas) throw new ApiError('无法验证当前账号的额度', 403)
+    const nextQuotas = existing.quotas && { ...existing.quotas }
+    let permissions = existing.permissions
     const name = 'name' in body ? stringField(body.name, '用户组名称', 40) : existing.name
     if ('name' in body) { fields.push('name = ?'); values.push(name) }
     if ('description' in body) { fields.push('description = ?'); values.push(stringField(body.description, '用户组说明', 160, false)) }
     if ('permissions' in body) {
-      const permissions = permissionsField(body.permissions)
+      permissions = permissionsField(body.permissions)
       if (levelGroup && permissions.includes(unlimitedQuotaPermission)) throw new ApiError('0–3 级用户组使用对应等级的额度', 400)
-      if (!permissions.every(permission => hasPermission(c.get('user')!, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
+      if (!permissions.every(permission => hasPermission(actor, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
       fields.push('permissions = ?')
       values.push(JSON.stringify(permissions))
     }
     if ('quotas' in body) {
-      if (!levelGroup || !existing.quotas) throw new ApiError('只有 0–3 级用户组可设置额度', 400)
+      if (!levelGroup || !nextQuotas) throw new ApiError('只有 0–3 级用户组可设置额度', 400)
       const quotas = body.quotas as Partial<GroupQuotas> | null
       if (!quotas || typeof quotas !== 'object' || Array.isArray(quotas) ||
         !Object.keys(quotas).length || Object.keys(quotas).some(key => !quotaKeys.some(quota => quota === key))) {
         throw new ApiError('用户组额度格式不正确')
       }
-      const actor = c.get('user')!
-      const progress = hasPermission(actor, unlimitedQuotaPermission) ? undefined : await getLevelProgress(db, actor.id)
-      const actorQuotas = progress ? (await getLevelGroupSettings(db))[progress.level] : undefined
       for (const key of quotaKeys) {
         if (!Object.hasOwn(quotas, key)) continue
         const value = quotas[key] ?? null
@@ -1451,8 +1498,10 @@ export function createApp(db: Database, config: AppConfig) {
         if (key === 'tags' && value !== null && value > defaultBookmarkTagLimit) {
           throw new ApiError(`每条书签的标签上限须为 0–${defaultBookmarkTagLimit} 的整数`)
         }
-        if (actorQuotas && value !== existing.quotas[key] && actorQuotas[key] !== null &&
-          (value === null || value > actorQuotas[key])) throw new ApiError('设置的额度不能超过当前账号的额度', 403)
+        if (actorQuotas && value !== nextQuotas[key] && !withinQuota(value, actorQuotas[key])) {
+          throw new ApiError('设置的额度不能超过当前账号的额度', 403)
+        }
+        nextQuotas[key] = value
         if (key === 'tags') {
           fields.push('tag_limit_unlimited = ?')
           values.push(Number(value === null))
@@ -1460,6 +1509,18 @@ export function createApp(db: Database, config: AppConfig) {
         }
         fields.push(`${quotaColumns[key]} = ?`)
         values.push(value)
+      }
+    }
+    const newQuotaGrants = (['bookmarks', 'tags'] as const).filter(key =>
+      permissions.includes(quotaPermissions[key]) && !existing.permissions.includes(quotaPermissions[key]))
+    if (actorQuotas && newQuotaGrants.length) {
+      const affectedQuotas = nextQuotas ? [nextQuotas] : (await db.all<{ groupId: string }>(
+        `SELECT DISTINCT level.group_id AS groupId
+         FROM effective_user_group_members member JOIN effective_user_group_members level ON level.user_id = member.user_id
+         WHERE member.group_id = ? AND level.group_id GLOB 'group-level-[0-4]'`, [id],
+      )).map(({ groupId }) => groups.find(group => group.id === groupId)?.quotas)
+      if (affectedQuotas.some(quotas => !quotas || newQuotaGrants.some(key => !withinQuota(quotas[key], actorQuotas[key])))) {
+        throw new ApiError('开启权限时设置的额度不能超过当前账号的额度', 403)
       }
     }
     if ('isDefault' in body) {
@@ -1945,8 +2006,14 @@ export function createApp(db: Database, config: AppConfig) {
     return [Number(reviewUsers), Number(reviewAnonymous)]
   }
 
+  function requiresOtherReviewer(reviewer: User, submitterId: string | null) {
+    return reviewer.role !== 'admin' && reviewer.id === submitterId
+  }
+
   async function pendingSubmission(id: string, scope: number[]) {
-    const submission = await db.get<Submission>(`SELECT ${submissionFields} FROM submissions WHERE id = ? AND ${submissionReviewScope}`, [id, ...scope])
+    const submission = await db.get<Submission & { submitterId: string | null }>(
+      `SELECT ${submissionFields},submitter_id AS submitterId FROM submissions WHERE id = ? AND ${submissionReviewScope}`, [id, ...scope],
+    )
     if (!submission) throw new ApiError('这条投稿不存在', 404)
     if (submission.status !== 'pending') throw new ApiError('这条投稿已经处理过了', 409)
     return submission
@@ -1954,8 +2021,11 @@ export function createApp(db: Database, config: AppConfig) {
 
   app.get('/api/submissions', async c => {
     const scope = reviewerScope(c)
-    const submissions = await db.all<Submission>(`SELECT ${submissionFields} FROM submissions WHERE ${submissionReviewScope}
+    const reviewer = c.get('user')!
+    const rows = await db.all<Submission & { submitterId: string | null }>(`SELECT ${submissionFields},submitter_id AS submitterId FROM submissions WHERE ${submissionReviewScope}
       ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC,id DESC`, scope)
+    const submissions = rows.map(({ submitterId, ...submission }) =>
+      submission.status === 'pending' && requiresOtherReviewer(reviewer, submitterId) ? { ...submission, requiresOtherReviewer: true } : submission)
     return c.json({ submissions: await withTags(submissions, 'submission') })
   })
 
@@ -1991,10 +2061,13 @@ export function createApp(db: Database, config: AppConfig) {
   app.post('/api/submissions/:id/approve', async c => {
     const id = c.req.param('id')!
     const scope = reviewerScope(c)
+    const reviewer = c.get('user')!
     const submission = await pendingSubmission(id, scope)
+    if (requiresOtherReviewer(reviewer, submission.submitterId)) throw new ApiError('请由另一位审核员处理此投稿', 403)
     const body = await readBody(c, { allowEmpty: true })
     const accepted = ['title', 'url', 'description', 'categoryId', 'categoryIds', 'tags', 'iconUrl']
     if (Object.keys(body).some(key => !accepted.includes(key))) throw new ApiError('审核书签字段格式不正确')
+    if (Object.hasOwn(body, 'iconUrl') && !hasPermission(reviewer, 'edit_bookmark_icon')) throw new ApiError('当前账户没有设置自定义图标的权限', 403)
     const existing = (await withTags([submission], 'submission'))[0]
     const value = await validateBookmark({ ...existing, ...body, ...('categoryId' in body && !('categoryIds' in body) ? { categoryIds: [body.categoryId] } : {}) })
     const iconUrl = bookmarkIconUrl(body.iconUrl)
@@ -2007,11 +2080,13 @@ export function createApp(db: Database, config: AppConfig) {
     const bookmarkId = crypto.randomUUID()
     const guard = crypto.randomUUID()
     try {
-      await auditedMutation(db, 'approve', c.get('user')!, { bookmarkIds: [bookmarkId], submissionIds: [id] }, [
+      await auditedMutation(db, 'approve', reviewer, { bookmarkIds: [bookmarkId], submissionIds: [id] }, [
         // Checking inside the transaction also prevents a stale review from
         // accepting a recommendation another administrator just handled.
         { sql: `INSERT INTO operation_guards (id,valid) SELECT ?,CASE WHEN EXISTS
-          (SELECT 1 FROM submissions WHERE id = ? AND status = 'pending' AND ${submissionReviewScope}) THEN 1 ELSE 0 END`, params: [guard, id, ...scope] },
+          (SELECT 1 FROM submissions WHERE id = ? AND status = 'pending' AND ${submissionReviewScope})
+          AND (? OR (SELECT COALESCE(MAX(rowid),0) FROM account_admin_events) = ?) THEN 1 ELSE 0 END`,
+        params: [guard, id, ...scope, Number(reviewer.isOwner), c.get('accountRevision')] },
         { sql: `INSERT INTO bookmarks (id,title,url,description,category_id,source_submission_id,created_by,icon_url)
           SELECT ?,?,?,?,${categoryChanged ? '?' : 'category_id'},id,created_by,? FROM submissions WHERE id = ? AND status = 'pending'`,
           params: [bookmarkId, value.title, value.url, value.description, ...(categoryChanged ? [value.categoryId] : []), iconUrl, id] },
@@ -2033,7 +2108,7 @@ export function createApp(db: Database, config: AppConfig) {
         { sql: 'DELETE FROM operation_guards WHERE id = ?', params: [guard] },
       ])
     } catch (error) {
-      if (error instanceof Error && error.message.includes('AUDIT_REVERT_CONFLICT')) throw new ApiError('这条投稿已经处理过了，请刷新审核列表', 409)
+      if (error instanceof Error && error.message.includes('AUDIT_REVERT_CONFLICT')) throw new ApiError('投稿已经处理过了或审核权限有变，请刷新审核列表', 409)
       if (error instanceof Error && error.message.includes('FOREIGN KEY constraint')) throw new ApiError('选择的文件夹已发生变化，请重新选择后保存', 409)
       throw error
     }
@@ -2043,13 +2118,16 @@ export function createApp(db: Database, config: AppConfig) {
   app.post('/api/submissions/:id/reject', async c => {
     const id = c.req.param('id')!
     const scope = reviewerScope(c)
+    const reviewer = c.get('user')!
     const submission = await pendingSubmission(id, scope)
     const body = await readBody(c, { allowEmpty: true })
     if (Object.keys(body).some(key => key !== 'reason')) throw new ApiError('拒绝投稿字段格式不正确')
     const reason = stringField(body.reason, '拒绝理由', 500, submission.createdBy !== null)
     const result = await db.get<{ id: string }>(`UPDATE submissions SET status = 'rejected',rejection_reason = ?
-      WHERE id = ? AND status = 'pending' AND ${submissionReviewScope} RETURNING id`, [reason || null, id, ...scope])
-    if (!result) throw new ApiError('这条投稿已经处理过了', 409)
+      WHERE id = ? AND status = 'pending' AND ${submissionReviewScope}
+      AND (? OR (SELECT COALESCE(MAX(rowid),0) FROM account_admin_events) = ?) RETURNING id`,
+    [reason || null, id, ...scope, Number(reviewer.isOwner), c.get('accountRevision')])
+    if (!result) throw new ApiError('投稿已经处理过了或审核权限有变，请刷新审核列表', 409)
     return c.json({ ok: true })
   })
 

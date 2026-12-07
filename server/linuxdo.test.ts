@@ -315,7 +315,7 @@ test('Linux DO needs a usable forum username to register a new account', async t
   assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM users'))?.count, 0)
 })
 
-test('only site settings managers can independently control Linux DO login and registration', async t => {
+test('only administrators can independently control Linux DO login and registration', async t => {
   const { begin, callback, register, request, loginOwner, calls, changeProfile } = setup(t)
   const owner = await loginOwner()
   const settingsPath = '/api/settings/auth'
@@ -351,6 +351,26 @@ test('only site settings managers can independently control Linux DO login and r
   assert.equal(calls(), before)
   assert.equal((await patch({ loginEnabled: true }, owner)).status, 200)
   assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=register')
+})
+
+test('delegated site settings cannot reopen Linux DO registration', async t => {
+  const { request, loginOwner, register } = setup(t)
+  const owner = await loginOwner()
+  const write = (path: string, method: 'POST' | 'PATCH', actor: string, body: object) => request(path, {
+    method, headers: { 'Content-Type': 'application/json', Cookie: actor }, body: JSON.stringify(body),
+  })
+  const groupResponse = await write('/api/user-groups', 'POST', owner, { name: 'Site settings', permissions: ['manage_settings'] })
+  assert.equal(groupResponse.status, 201)
+  const { group } = await groupResponse.json()
+  const session = cookie(await register(), 'bookmark_s_session')!
+  const directory = await (await request('/api/users/directory', { headers: { Cookie: owner } })).json()
+  const member = directory.users.find((user: { username: string }) => user.username === 'Reno_Dev')
+  assert.equal((await write(`/api/users/${member.id}`, 'PATCH', owner, { groupIds: [group.id] })).status, 200)
+  assert.equal((await write('/api/settings', 'PATCH', owner, { siteMode: 'private' })).status, 200)
+  assert.equal((await write('/api/settings/auth', 'PATCH', session, { signupEnabled: false })).status, 403)
+  assert.equal((await write('/api/settings', 'PATCH', session, { siteMode: 'public' })).status, 403)
+  assert.equal((await write('/api/settings/auth', 'PATCH', owner, { signupEnabled: false })).status, 200)
+  assert.equal((await write('/api/settings', 'PATCH', session, { siteMode: 'public' })).status, 200)
 })
 
 test('direct and Linux DO registration switches apply independently, including to pending authorizations', async t => {

@@ -105,6 +105,7 @@ export type Submission = {
   rejectionReason?: string | null;
   createdAt: string;
   createdBy: string | null;
+  requiresOtherReviewer?: boolean;
 };
 export type InboxMessage = {
   id: string;

@@ -1030,6 +1030,7 @@ export default function App() {
                 settings={{ siteMode: data!.siteMode, cacheSiteIcons: data?.cacheSiteIcons ?? true, registrationDisabled: data?.registrationDisabled ?? true }}
                 linuxDoSettings={data?.linuxDoSettings}
                 canManageSettings={canManageSettings}
+                canManageRegistration={data?.user?.role === "admin"}
                 canManageBackups={canManageBackups}
                 onChanged={refreshData}
                 onNotify={(message, error) => setToast({ message, error })}
@@ -1896,10 +1897,11 @@ export default function App() {
                             </button>
                             <button
                               className="primary-button"
+                              disabled={item.requiresOtherReviewer}
                               onClick={() => setModal({ kind: "review", submission: item })}
                             >
                               <Pencil size={14} />
-                              通过并编辑
+                              {item.requiresOtherReviewer ? "待他人审核" : "通过并编辑"}
                             </button>
                           </div>
                         ) : (

@@ -355,6 +355,11 @@ test('submission review permissions are scoped by author and results go only to 
     .map((item: { id: string }) => item.id).sort()
   assert.deepEqual(await list(userReviewer), [signedId, approvedId].sort())
   assert.deepEqual(await list(anonymousReviewer), [guestId])
+  const reviewerSubmission = await submit('reviewer-submission', userReviewer)
+  const ownQueue = await (await request('/api/submissions', 'GET', undefined, userReviewer)).json()
+  assert.equal(ownQueue.submissions.find((item: { id: string }) => item.id === reviewerSubmission).requiresOtherReviewer, true)
+  assert.equal((await review(reviewerSubmission, 'approve', userReviewer)).status, 403)
+  assert.equal((await review(approvedId, 'approve', userReviewer, { iconUrl: 'https://icons.example/review.png' })).status, 403)
   for (const action of ['approve', 'reject']) {
     assert.equal((await review(signedId, action, anonymousReviewer)).status, 404)
     assert.equal((await review(guestId, action, userReviewer)).status, 404)
@@ -646,11 +651,92 @@ test('delegated site settings and database backup permissions are independent', 
   const operator = await login('backup-operator', password)
   assert.equal((await request('/api/settings', 'GET', undefined, editor)).status, 200)
   assert.equal((await request('/api/settings', 'GET', undefined, operator)).status, 403)
+  assert.equal((await request('/api/settings', 'PATCH', { cacheSiteIcons: false }, editor)).status, 200)
+  assert.equal((await request('/api/settings', 'PATCH', { registrationDisabled: false }, editor)).status, 403)
+  assert.equal((await request('/api/settings/auth', 'PATCH', { initialLevelMode: 'match' }, editor)).status, 403)
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private' }, editor)).status, 200)
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'public' }, editor)).status, 200)
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private', registrationDisabled: false }, owner)).status, 200)
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'public' }, editor)).status, 403)
+  assert.equal((await request('/api/auth/register', 'POST', { username: 'registration-closed', password })).status, 403)
   for (const service of ['s3', 'webdav']) {
     assert.equal((await request('/api/settings/' + service, 'GET', undefined, editor)).status, 403)
     assert.equal((await request('/api/settings/' + service + '/backup', 'POST', undefined, editor)).status, 403)
     assert.equal((await request('/api/settings/' + service, 'GET', undefined, operator)).status, 503)
   }
+})
+
+test('submission approval cannot finish after a delegated review permission is revoked', async t => {
+  let captureApproval!: () => void
+  let releaseApproval!: () => void
+  const approvalCaptured = new Promise<void>(resolve => { captureApproval = resolve })
+  const approvalReleased = new Promise<void>(resolve => { releaseApproval = resolve })
+  const { db, request, login, createUser } = setup(database => ({
+    ...database,
+    async batch(statements) {
+      if (statements.some(statement => statement.sql.startsWith('INSERT INTO operations') && statement.params?.[1] === 'approve')) {
+        captureApproval()
+        await approvalReleased
+      }
+      await database.batch(statements)
+    },
+  }))
+  t.after(() => { releaseApproval(); db.close() })
+  const owner = await login()
+  const created = await request('/api/user-groups', 'POST', {
+    name: 'Delegate reviewers', permissions: ['review_user_submissions'],
+  }, owner)
+  assert.equal(created.status, 201)
+  const { group } = await created.json()
+  const reviewer = await createUser(owner, 'delegate-reviewer', { groupIds: [group.id] })
+  const author = await createUser(owner, 'submission-author')
+  const submitted = await request('/api/submissions', 'POST', input, await login(author.username, password))
+  assert.equal(submitted.status, 201)
+  const { submission } = await submitted.json()
+  const reviewerSession = await login(reviewer.username, password)
+  const approvalPath = `/api/submissions/${submission.id}/approve`
+  const approval = Promise.resolve(request(approvalPath, 'POST', undefined, reviewerSession))
+  await Promise.race([approvalCaptured, approval.then(() => assert.fail('Approval did not reach the guarded write'))])
+  assert.equal((await request(`/api/user-groups/${group.id}`, 'PATCH', { permissions: [] }, owner)).status, 200)
+  releaseApproval()
+  assert.equal((await approval).status, 409)
+  assert.equal((await db.get<{ status: string }>('SELECT status FROM submissions WHERE id = ?', [submission.id]))?.status, 'pending')
+  assert.equal(await db.get('SELECT id FROM bookmarks WHERE source_submission_id = ?', [submission.id]), undefined)
+  assert.equal((await request(approvalPath, 'POST', undefined, reviewerSession)).status, 403)
+})
+
+test('delegated account and group management stays within the actor’s effective quotas', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const created = await request('/api/user-groups', 'POST', {
+    name: 'Account support', permissions: ['manage_users', 'manage_groups', 'add_bookmarks', 'add_bookmark_tags'],
+  }, owner)
+  assert.equal(created.status, 201)
+  const { group } = await created.json()
+  assert.equal((await request('/api/user-groups/group-level-0', 'PATCH', { quotas: { bookmarks: 3, tags: 3 } }, owner)).status, 200)
+  const support = await createUser(owner, 'quota-support', { groupIds: [group.id] })
+  const supplemental = await request('/api/user-groups', 'POST', { name: 'Quota editor' }, owner)
+  assert.equal(supplemental.status, 201)
+  const { group: extra } = await supplemental.json()
+  const senior = await createUser(owner, 'quota-senior', { groupIds: [extra.id] })
+  const peer = await createUser(owner, 'quota-peer')
+  await db.run('INSERT INTO user_levels (user_id,level) VALUES (?,1)', [senior.id])
+  const delegate = await login(support.username, password)
+
+  const directory = await (await request('/api/users/directory', 'GET', undefined, delegate)).json()
+  const manageable = (id: string) => directory.users.find((user: { id: string }) => user.id === id).manageable
+  assert.equal(manageable(peer.id), true)
+  assert.equal(manageable(senior.id), false)
+  assert.equal((await request(`/api/users/${peer.id}`, 'PATCH', { status: 'suspended' }, delegate)).status, 200)
+  assert.equal((await request(`/api/users/${senior.id}`, 'PATCH', { password: 'a-replacement-test-password' }, delegate)).status, 403)
+  const level = '/api/user-groups/group-level-1'
+  const supplementalPath = `/api/user-groups/${extra.id}`
+  const permissions = ['submit_bookmarks', 'add_bookmarks', 'add_bookmark_tags']
+  assert.equal((await request(level, 'PATCH', { permissions }, delegate)).status, 403)
+  assert.equal((await request(supplementalPath, 'PATCH', { permissions: ['add_bookmarks'] }, delegate)).status, 403)
+  assert.equal((await request(level, 'PATCH', { permissions, quotas: { bookmarks: 3, tags: 3 } }, delegate)).status, 200)
+  assert.equal((await request(supplementalPath, 'PATCH', { permissions: ['add_bookmarks'] }, delegate)).status, 200)
 })
 
 test('a concurrent password reset cannot undo an administrator demotion', async t => {
