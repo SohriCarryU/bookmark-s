@@ -62,6 +62,30 @@ const categoryMetadata = (id: string) => `(SELECT json_object('id',c.id,'name',c
 
 const content = (snapshot: string) => `json_remove(${snapshot},'$.clicks')`
 
+function reviewContent(snapshot: string) {
+  const fields = ['title', 'url', 'description', 'categoryIds', 'tags', 'iconUrl']
+  return `json_array(${fields.map(field => `json_extract(${snapshot},'$.${field}')`).join(',')})`
+}
+
+function originalReview(change: string) {
+  return `(SELECT sc.before_json FROM operation_submission_changes sc
+    WHERE sc.operation_id = ${change}.operation_id AND sc.submission_id = json_extract(${change}.after_json,'$._sourceSubmissionId')
+    AND sc.before_json IS NOT NULL AND ${reviewContent('sc.before_json')} IS NOT ${reviewContent(`${change}.after_json`)})`
+}
+
+export async function listBookmarkEditors(db: Database, ids: string[]) {
+  return db.all<{ recordId: string; username: string }>(`WITH selected(id) AS (SELECT value FROM json_each(?)),
+    editors AS (
+      SELECT be.bookmark_id,be.username,be.created_at FROM selected JOIN bookmark_editors be ON be.bookmark_id = selected.id
+      UNION ALL
+      SELECT oc.bookmark_id,op.actor_name,op.created_at FROM selected
+      JOIN operation_changes oc ON oc.bookmark_id = selected.id JOIN operations op ON op.id = oc.operation_id AND op.action = 'approve'
+      WHERE json_extract(oc.after_json,'$.createdBy') IS NOT op.actor_name AND ${originalReview('oc')} IS NOT NULL
+    )
+    SELECT bookmark_id AS recordId,username FROM editors GROUP BY bookmark_id,username ORDER BY MIN(created_at),username`,
+  [JSON.stringify(ids)])
+}
+
 function captureBefore(id: string, targets: AuditTargets, includeCategoryAssociations = true): Statement[] {
   const relatedCategoryIds = includeCategoryAssociations ? targets.categoryIds ?? [] : []
   return [
@@ -118,6 +142,14 @@ export async function auditedMutation(db: Database, action: string, actor: Actor
           OR json_extract(oc.before_json,'$.tags') IS NOT json_extract(${bookmarkSnapshot('current_bookmark.id')},'$.tags')
           OR EXISTS (SELECT 1 FROM bookmark_categories bc WHERE bc.bookmark_id = current_bookmark.id AND bc.category_id NOT IN (SELECT value FROM json_each(oc.before_json,'$.categoryIds')))
           OR EXISTS (SELECT 1 FROM json_each(oc.before_json,'$.categoryIds') old WHERE old.value NOT IN (SELECT category_id FROM bookmark_categories WHERE bookmark_id = current_bookmark.id)))`,
+      params: [actor.username, id, actor.username],
+    }] : []),
+    ...(action === 'approve' ? [{
+      sql: `INSERT OR IGNORE INTO bookmark_editors (bookmark_id,username)
+        SELECT b.id,? FROM operation_changes oc JOIN bookmarks b ON b.id = oc.bookmark_id
+        JOIN operation_submission_changes sc ON sc.operation_id = oc.operation_id AND sc.submission_id = b.source_submission_id
+        WHERE oc.operation_id = ? AND b.created_by IS NOT ? AND sc.before_json IS NOT NULL
+        AND ${reviewContent('sc.before_json')} IS NOT ${reviewContent(bookmarkSnapshot('oc.bookmark_id'))}`,
       params: [actor.username, id, actor.username],
     }] : []),
     ...captureAfter(id),
@@ -185,21 +217,34 @@ export async function listOperations(db: Database, query: { q?: string; action?:
 function publicSnapshot(value: string | null) {
   if (!value) return null
   const { _sourceSubmissionId: _source, _editorDetails: _editors, _categoryDetails: _categories, ...bookmark } = JSON.parse(value)
-  return bookmark
+  return _source && bookmark.createdBy === null ? { ...bookmark, anonymousContributor: true } : bookmark
+}
+
+function publicChange(row: { beforeJson: string | null; afterJson: string | null; reviewJson: string | null }, actorName: string) {
+  const before = publicSnapshot(row.beforeJson)
+  const after = publicSnapshot(row.afterJson)
+  if (!row.reviewJson || !after) return { before, after }
+
+  // The actual pre-approval bookmark stays null for rollback. Use the submission only for the displayed comparison.
+  const { title, url, description, categoryId, categoryIds, tags, _categoryDetails: categories } = JSON.parse(row.reviewJson)
+  const reviewBefore = { ...after, title, url, description, categoryId, categoryIds, tags, categories: categories ?? [], iconUrl: null, editedBy: [] }
+  if (after.createdBy !== actorName && !after.editedBy?.includes(actorName)) after.editedBy = [actorName, ...(after.editedBy ?? [])]
+  return { before, after, reviewBefore }
 }
 
 export async function bookmarkHistory(db: Database, bookmarkId: string) {
   const bookmark = await db.get<{ id: string }>('SELECT id FROM bookmarks WHERE id = ?', [bookmarkId])
   if (!bookmark) throw new ApiError('这个书签不存在', 404)
-  const rows = await db.all<{ id: string; action: string; actorName: string; createdAt: string; beforeJson: string | null; afterJson: string | null }>(
+  const rows = await db.all<{ id: string; action: string; actorName: string; createdAt: string; beforeJson: string | null; afterJson: string | null; reviewJson: string | null }>(
     `SELECT op.id,op.action,op.actor_name AS actorName,op.created_at AS createdAt,
-      changes.before_json AS beforeJson,changes.after_json AS afterJson
+      changes.before_json AS beforeJson,changes.after_json AS afterJson,
+      CASE WHEN op.action = 'approve' THEN ${originalReview('changes')} END AS reviewJson
      FROM operation_changes AS changes JOIN operations AS op ON op.id = changes.operation_id
      WHERE changes.bookmark_id = ?
      ORDER BY op.created_at DESC,op.rowid DESC`, [bookmarkId])
   return { versions: rows.map(row => ({
     id: row.id, action: row.action, actorName: row.actorName, createdAt: row.createdAt,
-    before: publicSnapshot(row.beforeJson), after: publicSnapshot(row.afterJson),
+    ...publicChange(row, row.actorName),
   })) }
 }
 
@@ -207,14 +252,17 @@ export async function operationDetail(db: Database, id: string) {
   const row = await db.get<SummaryRow & { revertReason: string | null }>(`SELECT ${summaryFields},${revertReason('op.id')} AS revertReason FROM operations op WHERE op.id = ?`, [id])
   if (!row) throw new ApiError('这条操作记录不存在', 404)
   const [changes, tags, categories] = await Promise.all([
-    db.all<{ bookmarkId: string; before_json: string | null; after_json: string | null }>('SELECT bookmark_id AS bookmarkId,before_json,after_json FROM operation_changes WHERE operation_id = ? ORDER BY bookmark_id', [id]),
+    db.all<{ bookmarkId: string; beforeJson: string | null; afterJson: string | null; reviewJson: string | null }>(
+      `SELECT bookmark_id AS bookmarkId,before_json AS beforeJson,after_json AS afterJson,
+        ${row.action === 'approve' ? originalReview('changes') : 'NULL'} AS reviewJson
+       FROM operation_changes changes WHERE operation_id = ? ORDER BY bookmark_id`, [id]),
     db.all<{ before_json: string | null; after_json: string | null }>('SELECT before_json,after_json FROM operation_tag_changes WHERE operation_id = ? ORDER BY tag_id', [id]),
     db.all<{ before_json: string | null; after_json: string | null }>('SELECT before_json,after_json FROM operation_category_changes WHERE operation_id = ? ORDER BY category_id', [id]),
   ])
   const { revertReason: reason, ...summary } = row
   const tag = (json: string | null) => { if (!json) return null; const value = JSON.parse(json); return { id: value.id, name: value.name } }
   const category = (json: string | null) => { if (!json) return null; const { bookmarkIds: _bookmarks, submissionIds: _submissions, ...value } = JSON.parse(json); return value }
-  return { operation: asSummary(summary), changes: changes.map(change => ({ bookmarkId: change.bookmarkId, before: publicSnapshot(change.before_json), after: publicSnapshot(change.after_json) })),
+  return { operation: asSummary(summary), changes: changes.map(change => ({ bookmarkId: change.bookmarkId, ...publicChange(change, row.actorName) })),
     canRevert: reason === null, revertReason: reason, tagChanges: tags.map(change => ({ before: tag(change.before_json), after: tag(change.after_json) })),
     categoryChanges: categories.map(change => ({ before: category(change.before_json), after: category(change.after_json) })) }
 }

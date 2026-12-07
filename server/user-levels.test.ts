@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createApp } from './app.js'
 import { createSqliteDatabase } from './sqlite.js'
-import { levelLimits, maxBookmarkTags, type LevelProgress } from '../shared/user-levels.js'
+import { levelLimits, defaultBookmarkTagLimit, type LevelProgress } from '../shared/user-levels.js'
 import { unlimitedQuotaPermission } from '../shared/permissions.js'
 
 const config = {
@@ -34,8 +34,8 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   }
   const author = await login('author')
   const voters = [owner, await login('reviewer-one'), await login('reviewer-two')]
-  assert.equal((await request('/user-groups/group-level-1', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
-  assert.equal((await request('/user-groups/group-level-2', 'PATCH', { permissions: ['pin_category_bookmarks'] }, owner)).status, 200)
+  assert.equal((await request('/user-groups/group-level-1', 'PATCH', { permissions: ['add_bookmarks', 'submit_bookmarks'] }, owner)).status, 200)
+  assert.equal((await request('/user-groups/group-level-2', 'PATCH', { permissions: ['pin_category_bookmarks', 'submit_bookmarks'] }, owner)).status, 200)
   assert.equal((await request('/user-groups/group-level-3', 'PATCH', { permissions: [unlimitedQuotaPermission] }, owner)).status, 400)
   assert.equal((await request('/users', 'POST', { username: 'direct-level', password, groupIds: ['group-level-3'] }, owner)).status, 403)
   async function checkGroups(level: number, canAdd = false, canPin = false) {
@@ -51,8 +51,14 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
   const comment = (bookmarkId: string, body: string) => request(`/bookmarks/${bookmarkId}/comments`, 'POST', { body }, author)
   const commentsPath = '/bookmarks/github/comments'
   assert.equal((await request('/me/level')).status, 401)
-  const quotasByLevel = levelLimits.map(limits => ({ ...limits, bookmarks: null, tags: maxBookmarkTags }))
-  assert.deepEqual(await progress(), { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount: 0, publishedBookmarks: 0, quotasByLevel })
+  const quotasByLevel = [
+    ...levelLimits.map(limits => ({ ...limits, bookmarks: null, tags: defaultBookmarkTagLimit })),
+    { bookmarks: null, comments: null, favorites: null, tags: null },
+  ]
+  const permissionsByLevel = [
+    ['submit_bookmarks'], ['add_bookmarks', 'submit_bookmarks'], ['submit_bookmarks', 'pin_category_bookmarks'], ['submit_bookmarks'], ['submit_bookmarks'],
+  ]
+  assert.deepEqual(await progress(), { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount: 0, publishedBookmarks: 0, quotasByLevel, permissionsByLevel })
   await checkGroups(0)
   const competing = await Promise.all([comment('github', 'First comment'), comment('github', 'Another comment')])
   assert.deepEqual(competing.map(result => result.status).sort(), [201, 409])
@@ -122,7 +128,7 @@ test('approved sites and other users’ likes promote accounts and unlock atomic
     if (index === 6) app = createApp(db, config) // Keep the production hourly submission limit in place.
     await approveSite(index, author)
   }
-  assert.deepEqual(await progress(), { level: 3, approvedSites: 10, commentLikes: 12, favoriteCount: 11, publishedBookmarks: 0, quotasByLevel })
+  assert.deepEqual(await progress(), { level: 3, approvedSites: 10, commentLikes: 12, favoriteCount: 11, publishedBookmarks: 0, quotasByLevel, permissionsByLevel })
   await checkGroups(3)
   const upgrades = await db.all<{ target: string }>("SELECT target_name AS target FROM account_admin_events WHERE action = 'level_upgrade' ORDER BY rowid")
   assert.deepEqual(upgrades.map(event => event.target), ['author → 1 级', 'author → 2 级', 'author → 3 级'])

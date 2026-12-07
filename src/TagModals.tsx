@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { api, messageOf } from "./api";
+import { maxTagsPerRequest } from "../shared/user-levels";
 import Modal from "./Modal";
 import TagEditor, { collectTagNames } from "./TagEditor";
 import type { TagCount } from "./types";
@@ -24,7 +25,7 @@ export function BatchTagsModal({
 }: {
   bookmarkIds: string[];
   mode: "add" | "remove";
-  bookmarkTagLimit: number;
+  bookmarkTagLimit: number | null;
   tags: TagCount[];
   onClose: () => void;
   onSaved: () => Promise<void>;
@@ -37,7 +38,7 @@ export function BatchTagsModal({
     event.preventDefault();
     setError("");
     try {
-      const values = collectTagNames(names, draft);
+      const values = collectTagNames(names, draft, maxTagsPerRequest);
       if (!values.length) throw new Error("请至少选择或输入一个标签");
       setBusy(true);
       await api("/bookmarks/batch-tags", {
@@ -65,11 +66,12 @@ export function BatchTagsModal({
             draft={draft}
             onDraftChange={setDraft}
             suggestions={tags}
+            selectionLimit={maxTagsPerRequest}
             disabled={busy}
           />
           <p className="form-note">
             {mode === "add"
-              ? `保留原有标签，重复标签会自动跳过。添加后每条书签最多可有 ${bookmarkTagLimit} 个标签。`
+              ? `保留原有标签，重复标签会自动跳过。${bookmarkTagLimit === null ? "每条书签标签数量不限。" : `添加后每条书签最多可有 ${bookmarkTagLimit} 个标签。`}`
               : "只移除所选标签，其他标签和书签都会保留。"}
           </p>
           {error && (

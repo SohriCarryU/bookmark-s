@@ -31,7 +31,7 @@ test.afterEach(async () => {
   // Recommendations have no deletion API; keep their temporary review rows out of the inbox.
   for (const submission of await submissions()) {
     if (!original.submissions.has(submission.id) && submission.status === 'pending') {
-      expect((await admin.post(`/api/submissions/${submission.id}/reject`)).ok()).toBeTruthy();
+      expect((await admin.post(`/api/submissions/${submission.id}/reject`, { data: { reason: '清理测试投稿' } })).ok()).toBeTruthy();
     }
   }
   for (const category of data.categories) {
@@ -264,7 +264,7 @@ test('folder deletion migrates exclusive hidden bookmarks and recommendations, p
   const target = await category('E2E Target Folder', '#5689BD');
   const remaining = await category('E2E Remaining Folder', '#54775E');
   const user = await createUser('category-migration-member');
-  expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: ['add_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'] } })).ok()).toBeTruthy();
+  expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions: ['add_bookmarks', 'submit_bookmarks', 'pin_category_bookmarks', 'pin_all_bookmarks'] } })).ok()).toBeTruthy();
   const member = await request.newContext({ baseURL, storageState: { cookies: fixtureCookies(baseURL, user), origins: [] } });
   try {
     async function bookmark(title: string, categoryIds: string[], tags: string[] = []): Promise<Bookmark> {

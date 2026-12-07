@@ -28,6 +28,7 @@ export function BookmarkModal({
   canManageIcons = false,
   editPermissions = [],
   bookmarkTagLimit,
+  anonymousShare = false,
   onClose,
   onSaved,
 }: {
@@ -36,7 +37,8 @@ export function BookmarkModal({
   defaultCategory?: string;
   canManageIcons?: boolean;
   editPermissions?: PermissionKey[];
-  bookmarkTagLimit?: number;
+  bookmarkTagLimit?: number | null;
+  anonymousShare?: boolean;
   onClose: () => void;
   onSaved: (bookmark?: Bookmark) => void;
 } & (
@@ -83,7 +85,7 @@ export function BookmarkModal({
     const fields = new FormData(event.currentTarget);
     let tagNames: string[];
     try {
-      tagNames = collectTagNames(selectedTags, canAddTags ? tagDraft : "");
+      tagNames = collectTagNames(selectedTags, canAddTags ? tagDraft : "", editing ? null : undefined);
     } catch (error) {
       setError(messageOf(error));
       return;
@@ -128,7 +130,7 @@ export function BookmarkModal({
     setError("");
     try {
       const path = isShare
-        ? "/submissions"
+        ? (anonymousShare ? "/submissions/anonymous" : "/submissions")
         : isReview
           ? `/submissions/${submission.id}/approve`
           : bookmark
@@ -148,11 +150,11 @@ export function BookmarkModal({
   return (
     <Modal
       title={
-        isShare ? "分享一个好网站" : isReview ? "编辑分享书签" : bookmark ? "编辑书签" : "收藏新的发现"
+        isShare ? (anonymousShare ? "匿名提交书签" : "提交书签审核") : isReview ? "编辑分享书签" : bookmark ? "编辑书签" : "收藏新的发现"
       }
       subtitle={
         isShare
-          ? "有趣的灵感，实用的工具，都值得被更多人发现。"
+          ? (anonymousShare ? "审核通过后，书签将以「匿名用户」的署名收录。" : "审核通过后，书签将加入收藏馆。")
           : isReview
             ? "确认网站信息、所属文件夹和标签，保存后通过分享并加入收藏馆。"
             : "为喜欢的网站，留一个随时能找到的位置。"
@@ -267,6 +269,7 @@ export function BookmarkModal({
             disabled={busy}
             allowAdd={canAddTags}
             bookmarkTagLimit={editing ? bookmarkTagLimit : undefined}
+            selectionLimit={editing ? null : undefined}
             lockedNames={canRemoveTags ? [] : originalTags}
           />}
           {canEdit("description") && <label className="form-field">
@@ -300,7 +303,7 @@ export function BookmarkModal({
             onClick={onClose}
             disabled={busy}
           >
-            {isReview ? "返回收件箱" : "取消"}
+            {isReview ? "返回审核列表" : "取消"}
           </button>
           <button
             className="primary-button"
@@ -315,7 +318,7 @@ export function BookmarkModal({
             ) : (
               <Plus size={16} />
             )}
-            {isShare ? "提交分享" : isReview ? "通过并保存" : bookmark ? "保存修改" : "添加书签"}
+            {isShare ? (anonymousShare ? "匿名提交" : "提交审核") : isReview ? "通过并保存" : bookmark ? "保存修改" : "添加书签"}
           </button>
         </div>
       </form>

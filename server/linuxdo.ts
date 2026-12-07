@@ -5,7 +5,7 @@ const authorizeEndpoint = 'https://connect.linux.do/oauth2/authorize'
 const tokenEndpoint = 'https://connect.linux.do/oauth2/token'
 const userEndpoint = 'https://connect.linux.do/api/user'
 
-export type LinuxDoIdentity = { id: string; username: string }
+export type LinuxDoIdentity = { id: string; username: string; trustLevel: number }
 
 export interface LinuxDoConfig {
   clientId?: string
@@ -57,7 +57,12 @@ export function createLinuxDoClient(config: LinuxDoConfig | undefined, publicOri
       const id = typeof rawId === 'string' ? rawId : Number.isSafeInteger(rawId) ? String(rawId) : ''
       if (!/^[1-9]\d{0,31}$/.test(id)) throw new ApiError('Linux DO 未返回可用的账号标识', 502)
       if (user?.active !== true) throw new ApiError('此 Linux DO 账号无法登录', 403)
-      return { id, username: typeof user.username === 'string' ? user.username : '' }
+      const trustLevel = user.trust_level
+      return {
+        id,
+        username: typeof user.username === 'string' ? user.username : '',
+        trustLevel: typeof trustLevel === 'number' && Number.isSafeInteger(trustLevel) && trustLevel >= 0 ? trustLevel : 0,
+      }
     },
   }
 }

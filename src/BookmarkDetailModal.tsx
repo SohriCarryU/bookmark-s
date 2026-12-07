@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
 import { ExternalLink, LoaderCircle, MessageCircle, ThumbsUp, Trash2 } from "lucide-react";
 import { api, messageOf } from "./api";
+import { bookmarkAuthor } from "./bookmark-authors";
 import Modal from "./Modal";
 import SiteIcon from "./SiteIcon";
 import type { Bookmark, BookmarkComment, User } from "./types";
@@ -66,6 +67,7 @@ export default function BookmarkDetailModal({ bookmark, hostname, user, snapshot
   const commentsPath = `/bookmarks/${encodeURIComponent(bookmark.id)}/comments`;
   const quota = comments?.commentQuota;
   const quotaReached = !!quota && quota.limit !== null && quota.used >= quota.limit;
+  const author = bookmarkAuthor(bookmark);
   const editors = [...new Set(bookmark.editedBy ?? [])].filter((name) => name !== bookmark.createdBy);
 
   useEffect(() => {
@@ -154,8 +156,8 @@ export default function BookmarkDetailModal({ bookmark, hostname, user, snapshot
         </section>
         <section className="bookmark-detail-section">
           <h3>贡献者</h3>
-          {bookmark.createdBy || editors.length ? <ul className="bookmark-detail-contributors">
-            {bookmark.createdBy && <li><strong>@{bookmark.createdBy}</strong><span>添加者</span></li>}
+          {author || editors.length ? <ul className="bookmark-detail-contributors">
+            {author && <li><strong>{author}</strong><span>添加者</span></li>}
             {editors.map((name) => <li key={name}><strong>@{name}</strong><span>编辑者</span></li>)}
           </ul> : <p className="bookmark-detail-muted">暂无贡献者记录</p>}
         </section>

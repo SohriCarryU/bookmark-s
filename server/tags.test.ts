@@ -48,7 +48,7 @@ test('tag validation rejects malformed values and never partially updates a book
   const { request, login } = setup(db)
   const cookie = await login()
   const before = await db.get('SELECT * FROM bookmarks WHERE id = ?', ['github'])
-  for (const tags of [null, 'one', [''], ['   '], [3], ['a\nb'], ['x'.repeat(25)], Array.from({ length: 13 }, (_, i) => `tag${i}`)]) {
+  for (const tags of [null, 'one', [''], ['   '], [3], ['a\nb'], ['x'.repeat(25)], Array.from({ length: 101 }, (_, i) => `tag${i}`)]) {
     const result = await request('/api/bookmarks/github', 'PATCH', { title: 'must not change', tags }, cookie)
     assert.equal(result.status, 400, JSON.stringify(tags))
   }
@@ -140,24 +140,23 @@ test('batch add/remove keeps originals and validates every selection before writ
   assert.equal((await (await request('/api/bootstrap')).json()).tags.some((tag: { name: string }) => tag.name === 'Batch test'), false)
 })
 
-test('batch limit failures roll back every tag, and SQL guard enforces the same invariant', async t => {
+test('new bookmarks and submissions retain the initial tag limit', async t => {
   const db = createSqliteDatabase(':memory:')
   t.after(() => db.close())
   const { request, login } = setup(db)
   const cookie = await login()
-  await request('/api/bookmarks/github', 'PATCH', { tags: Array.from({ length: 12 }, (_, i) => `Full ${i}`) }, cookie)
-  const assignments = await db.all('SELECT * FROM bookmark_tags ORDER BY bookmark_id,tag_id')
-  const response = await request('/api/bookmarks/batch-tags', 'POST', { bookmarkIds: ['excalidraw', 'github'], tags: ['Too many'], mode: 'add' }, cookie)
-  assert.equal(response.status, 400)
-  assert.deepEqual(await db.all('SELECT * FROM bookmark_tags ORDER BY bookmark_id,tag_id'), assignments)
-  assert.equal(await db.get('SELECT id FROM tags WHERE name = ?', ['Too many']), undefined)
-  await assert.rejects(db.batch([
-    { sql: 'INSERT INTO tags (id,name,normalized_name) VALUES (?,?,?)', params: ['rollback-tag', 'Rollback', 'rollback'] },
-    { sql: 'INSERT INTO bookmark_tags (bookmark_id,tag_id) VALUES (?,?)', params: ['excalidraw', 'rollback-tag'] },
-    { sql: 'INSERT INTO bookmark_tags (bookmark_id,tag_id) VALUES (?,?)', params: ['github', 'rollback-tag'] },
-  ]), /BOOKMARK_TAG_LIMIT/)
-  assert.deepEqual(await db.all('SELECT * FROM bookmark_tags ORDER BY bookmark_id,tag_id'), assignments)
-  assert.equal(await db.get('SELECT id FROM tags WHERE id = ?', ['rollback-tag']), undefined)
+  const tags = Array.from({ length: 13 }, (_, i) => `Initial ${i}`)
+  assert.equal((await request('/api/bookmarks', 'POST', { ...newBookmark, tags }, cookie)).status, 400)
+  assert.equal((await request('/api/submissions', 'POST', { ...newBookmark, tags })).status, 400)
+  const pending = await request('/api/submissions', 'POST', { ...newBookmark, tags: tags.slice(0, 12) })
+  assert.equal(pending.status, 201)
+  const { submission } = await pending.json()
+  const approval = '/api/submissions/' + submission.id + '/approve'
+  assert.equal((await request(approval, 'POST', { tags }, cookie)).status, 400)
+  assert.equal(await db.get('SELECT id FROM tags WHERE name = ?', ['Initial 12']), undefined)
+  const approved = await request(approval, 'POST', undefined, cookie)
+  assert.equal(approved.status, 200)
+  assert.equal((await approved.json()).bookmark.tags.length, 12)
 })
 
 test('600-bookmark collections support 200-item batches within D1 bind parameter limits', async t => {

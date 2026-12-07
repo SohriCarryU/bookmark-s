@@ -3,7 +3,7 @@ import { LoaderCircle } from "lucide-react";
 import { api, messageOf } from "./api";
 import Modal from "./Modal";
 import { permissionSections, permissionLabels, unlimitedQuotaPermission, type PermissionKey } from "../shared/permissions";
-import { maxBookmarkTags, quotaLabels, type GroupQuotas, type QuotaKey } from "../shared/user-levels";
+import { defaultBookmarkTagLimit, quotaLabels, type GroupQuotas, type QuotaKey } from "../shared/user-levels";
 import { registrationMethodLabels } from "../shared/registration-methods";
 import type { AssignableGroup, ManagedUser, User, UserGroup } from "./types";
 
@@ -207,13 +207,13 @@ function QuotaChoice({ kind, label, value, checked, disabled, onChange }: {
       <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
       {label}
     </label>
-    <div className={`form-field users-quota-input${isTagQuota ? " users-tag-quota-input" : ""}`}>
+    <div className="form-field users-quota-input">
       <input name={kind} aria-label={quotaLabels[kind]} type="number" min={kind === "bookmarks" || isTagQuota ? 0 : 1}
-        step={1} max={isTagQuota ? maxBookmarkTags : Number.MAX_SAFE_INTEGER} value={unlimited ? "" : quantity} placeholder={unlimited ? "—" : undefined}
+        step={1} max={isTagQuota ? defaultBookmarkTagLimit : Number.MAX_SAFE_INTEGER} value={unlimited ? "" : quantity} placeholder={unlimited ? "—" : undefined}
         required disabled={!enabled || unlimited} onChange={(event) => setQuantity(event.target.value)} />
       <span className="users-quota-unit" aria-hidden="true">{!unlimited && (kind === "comments" ? "条 / 书签" : isTagQuota ? "个 / 书签" : "个")}</span>
-      {!isTagQuota && <button type="button" className="users-quota-unlimited" aria-pressed={unlimited}
-        aria-label={quotaLabels[kind] + "不限"} disabled={!enabled} onClick={() => setUnlimited(!unlimited)}>不限</button>}
+      <button type="button" className="users-quota-unlimited" aria-pressed={unlimited}
+        aria-label={quotaLabels[kind] + "不限"} disabled={!enabled} onClick={() => setUnlimited(!unlimited)}>不限</button>
       {unlimited && <input type="hidden" name={kind} value="unlimited" disabled={!enabled} />}
     </div>
   </div>;
@@ -251,7 +251,7 @@ export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProp
       comments: quotaValue(values.get("comments")),
       favorites: quotaValue(values.get("favorites")),
       ...(publishLimit === null ? {} : { bookmarks: quotaValue(publishLimit) }),
-      ...(tagLimit === null ? {} : { tags: Number(tagLimit) }),
+      ...(tagLimit === null ? {} : { tags: quotaValue(tagLimit) }),
     } : undefined;
     void save("/user-groups/" + encodeURIComponent(group.id), "PATCH", "已保存用户组",
       system ? { permissions, quotas: quotaValues } : { ...details, permissions });

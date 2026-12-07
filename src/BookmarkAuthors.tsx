@@ -1,11 +1,13 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { bookmarkAuthor } from "./bookmark-authors";
 import type { Bookmark } from "./types";
 
 export default function BookmarkAuthors({ bookmark }: { bookmark: Bookmark }) {
+  const author = bookmarkAuthor(bookmark);
   const names = useMemo(() => [...new Set([
-    ...(bookmark.createdBy ? [bookmark.createdBy] : []),
-    ...(bookmark.editedBy ?? []),
-  ])], [bookmark.createdBy, bookmark.editedBy]);
+    ...(author ? [author] : []),
+    ...(bookmark.editedBy ?? []).map(name => `@${name}`),
+  ])], [author, bookmark.editedBy]);
   const containerRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLDivElement>(null);
   const [visibleCount, setVisibleCount] = useState(1);
@@ -44,19 +46,19 @@ export default function BookmarkAuthors({ bookmark }: { bookmark: Bookmark }) {
 
   if (!names.length) return null;
   const description = [
-    bookmark.createdBy ? `添加者：@${bookmark.createdBy}` : "",
+    author ? `添加者：${author}` : "",
     bookmark.editedBy?.length ? `编辑者：${bookmark.editedBy.map((name) => `@${name}`).join(" ")}` : "",
   ].filter(Boolean).join("；");
   const hidden = names.slice(visibleCount);
   return (
     <div className="bookmark-author bookmark-authors" ref={containerRef} title={description} role="group" aria-label={description}>
       <div className="author-measure" ref={measureRef} aria-hidden="true">
-        {names.map((name) => <span className="author-measure-name" key={name} data-name={`@${name}`} />)}
+        {names.map((name) => <span className="author-measure-name" key={name} data-name={name} />)}
       </div>
       {names.slice(0, visibleCount).map((name, index) => (
-        <span className={`author-name${index === 0 ? " first-author" : ""}`} key={name}>@{name}</span>
+        <span className={`author-name${index === 0 ? " first-author" : ""}`} key={name}>{name}</span>
       ))}
-      {hidden.length > 0 && <span className="authors-more" tabIndex={0} role="img" title={description} aria-label={`还有 ${hidden.length} 位署名用户：${hidden.map((name) => `@${name}`).join(" ")}`}>+</span>}
+      {hidden.length > 0 && <span className="authors-more" tabIndex={0} role="img" title={description} aria-label={`还有 ${hidden.length} 位署名用户：${hidden.join(" ")}`}>+</span>}
     </div>
   );
 }

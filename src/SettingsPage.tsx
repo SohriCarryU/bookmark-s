@@ -137,24 +137,23 @@ export default function SettingsPage({
             </button>
           </div>
         </form>
-        {saved.siteMode === "public" && (
-          <div className="settings-permissions settings-registration">
-            <div className="settings-permission-row">
-              <div className="settings-permission-copy">
-                <label htmlFor={`${id}-registration-disabled`}>开放直接注册</label>
-                <p id={`${id}-registration-hint`}>访客可用用户名和密码创建账号。Linux DO 注册使用独立开关。</p>
-              </div>
-              <button id={`${id}-registration-disabled`} type="button" role="switch" className="settings-switch"
-                aria-checked={!saved.registrationDisabled} aria-describedby={`${id}-registration-hint`}
-                aria-busy={busy === "registrationDisabled"} disabled={!!busy} onClick={() => void toggleSwitch("registrationDisabled")}>
-                <span className="settings-switch-thumb" aria-hidden="true" />
-              </button>
-            </div>
+      </SettingsSection>
+      <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} onChanged={refreshSession} onNotify={onNotify}>
+        <div className="settings-permission-row">
+          <div className="settings-permission-copy">
+            <label htmlFor={`${id}-direct-registration`}>开放直接注册</label>
+            <p id={`${id}-registration-hint`}>{saved.siteMode === "public"
+              ? "访客可用用户名和密码创建账号。"
+              : "私人模式下暂停直接注册，切换到公开模式后可调整此开关。"}</p>
             {switchErrors.registrationDisabled && <p className="form-error" role="alert">{switchErrors.registrationDisabled}</p>}
           </div>
-        )}
-      </SettingsSection>
-      <LoginSettings settings={linuxDoSettings} privateSite={saved.siteMode === "private"} onChanged={refreshSession} onNotify={onNotify} />
+          <button id={`${id}-direct-registration`} type="button" role="switch" className="settings-switch"
+            aria-checked={saved.siteMode === "public" && !saved.registrationDisabled} aria-describedby={`${id}-registration-hint`}
+            aria-busy={busy === "registrationDisabled"} disabled={!!busy || saved.siteMode === "private"} onClick={() => void toggleSwitch("registrationDisabled")}>
+            <span className="settings-switch-thumb" aria-hidden="true" />
+          </button>
+        </div>
+      </LoginSettings>
       <SettingsSection
         headingId={`${id}-icons-heading`}
         title="网站图标"

@@ -1,9 +1,9 @@
 import { useId, useState } from "react";
 import { Plus, X } from "lucide-react";
-import { maxBookmarkTags } from "../shared/user-levels";
+import { defaultBookmarkTagLimit } from "../shared/user-levels";
 import type { Tag } from "./types";
 
-export function collectTagNames(selected: string[], draft: string) {
+export function collectTagNames(selected: string[], draft: string, selectionLimit: number | null = defaultBookmarkTagLimit) {
   const names = [...selected];
   const keys = new Set(names.map((name) => name.toLowerCase()));
   for (const part of draft.split(/[,，\n]/)) {
@@ -15,7 +15,7 @@ export function collectTagNames(selected: string[], draft: string) {
       keys.add(name.toLowerCase());
     }
   }
-  if (names.length > maxBookmarkTags) throw new Error(`每个书签最多添加 ${maxBookmarkTags} 个标签`);
+  if (selectionLimit !== null && names.length > selectionLimit) throw new Error(`最多选择 ${selectionLimit} 个标签`);
   return names;
 }
 
@@ -29,6 +29,7 @@ export default function TagEditor({
   allowAdd = true,
   lockedNames = [],
   bookmarkTagLimit,
+  selectionLimit = defaultBookmarkTagLimit,
 }: {
   value: string[];
   onChange: (value: string[]) => void;
@@ -38,7 +39,8 @@ export default function TagEditor({
   disabled?: boolean;
   allowAdd?: boolean;
   lockedNames?: string[];
-  bookmarkTagLimit?: number;
+  bookmarkTagLimit?: number | null;
+  selectionLimit?: number | null;
 }) {
   const inputId = useId();
   const [error, setError] = useState("");
@@ -54,7 +56,7 @@ export default function TagEditor({
   );
   function add(raw: string) {
     try {
-      onChange(collectTagNames(value, raw));
+      onChange(collectTagNames(value, raw, selectionLimit));
       onDraftChange("");
       setError("");
     } catch (error) {
@@ -119,7 +121,8 @@ export default function TagEditor({
         </button>
       </div>}
       {allowAdd && <p className="tag-editor-hint" id={`${inputId}-hint`}>
-        {bookmarkTagLimit === undefined ? `${value.length}/${maxBookmarkTags} 个标签` : `${value.length} 个标签 · 添加后最多 ${bookmarkTagLimit} 个`}
+        {selectionLimit === null ? `${value.length} 个标签` : `${value.length}/${selectionLimit} 个标签`}
+        {bookmarkTagLimit === null ? " · 添加标签不限" : bookmarkTagLimit === undefined ? "" : ` · 添加后最多 ${bookmarkTagLimit} 个`}
         {" · 每个最多 24 字 · 保存时也会添加输入中的标签"}
       </p>}
       {allowAdd && available.length > 0 && (
@@ -129,7 +132,7 @@ export default function TagEditor({
               type="button"
               className="tag-filter-pill"
               key={tag.id}
-              disabled={disabled || value.length >= maxBookmarkTags}
+              disabled={disabled || (selectionLimit !== null && value.length >= selectionLimit)}
               onClick={() => {
                 onChange([...value, tag.name]);
                 onDraftChange("");

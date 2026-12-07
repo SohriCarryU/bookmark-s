@@ -36,6 +36,7 @@ export type Bookmark = {
   pinned: boolean;
   createdAt: string;
   createdBy: string | null;
+  anonymousContributor?: boolean;
   editedBy: string[];
 };
 export type BookmarkComment = {
@@ -101,8 +102,16 @@ export type Submission = {
   categoryIds: string[];
   tags: Tag[];
   status: "pending" | "approved" | "rejected";
+  rejectionReason?: string | null;
   createdAt: string;
   createdBy: string | null;
+};
+export type InboxMessage = {
+  id: string;
+  subject: string;
+  body: string;
+  createdAt: string;
+  readAt: string | null;
 };
 export type LoginProvider = { id: string; name: string };
 
@@ -114,6 +123,7 @@ export type Bootstrap = {
   spotlightBookmarkIds?: string[];
   favoriteBookmarkIds: string[];
   levelProgress?: LevelProgress;
+  unreadInboxCount?: number;
   user: User | null;
   loginProviders?: LoginProvider[];
   linuxDoSettings?: LinuxDoSettings;
@@ -167,6 +177,7 @@ export type OperationChange = {
   bookmarkId: string;
   before: OperationBookmark | null;
   after: OperationBookmark | null;
+  reviewBefore?: OperationBookmark;
 };
 export type OperationDetail = {
   operation: OperationSummary;
@@ -183,6 +194,7 @@ export type BookmarkHistoryVersion = {
   createdAt: string;
   before: OperationBookmark | null;
   after: OperationBookmark | null;
+  reviewBefore?: OperationBookmark;
 };
 export type OperationList = {
   operations: OperationSummary[];

@@ -362,6 +362,8 @@ test('approval saves the reviewed bookmark while retaining the original recommen
   assert.deepEqual(bookmark.tags.map((tag: { name: string }) => tag.name), ['AI', 'Reviewed tag'])
   assert.equal(bookmark.iconUrl, 'https://icons.example.com/review.svg')
   assert.equal(bookmark.createdBy, null)
+  assert.equal(bookmark.anonymousContributor, true)
+  assert.deepEqual(bookmark.editedBy, ['admin'])
   assert.equal(bookmark.pinned, false)
   assert.equal(bookmark.clicks, 0)
   const inbox = await (await request('/api/submissions', 'GET', undefined, cookie)).json()
@@ -393,6 +395,8 @@ test('partial and empty approval bodies keep omitted fields and accept the legac
   const original = (await unchanged.json()).bookmark
   assert.deepEqual(original.categoryIds, input.categoryIds)
   assert.deepEqual(original.tags, second.submission.tags)
+  assert.equal(original.anonymousContributor, true)
+  assert.deepEqual(original.editedBy, [])
 })
 
 test('invalid review data and duplicate final URLs leave the recommendation pending and create no partial bookmark', async t => {
@@ -509,6 +513,10 @@ test('Cloudflare migration and local initialization produce the same schema and 
   migration.exec(readFileSync(new URL('../migrations/0025_bookmark_tag_quotas.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0026_user_registration_method.sql', import.meta.url), 'utf8'))
   migration.exec(readFileSync(new URL('../migrations/0027_registration_setup.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0028_unlimited_bookmark_tags.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0029_bookmark_submission_permissions.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0030_bookmark_review_and_inbox.sql', import.meta.url), 'utf8'))
+  migration.exec(readFileSync(new URL('../migrations/0031_linuxdo_initial_levels.sql', import.meta.url), 'utf8'))
   for (const table of ['settings', 'categories', 'submissions', 'bookmarks', 'tags', 'bookmark_tags', 'submission_tags', 'users', 'user_groups', 'user_group_members', 'bookmark_categories', 'submission_categories', 'bookmark_editors', 'user_blocked_tags', 'owner_auth', 'operations', 'operation_changes', 'operation_tag_changes', 'operation_submission_changes', 'bookmark_revisions', 'operation_guards', 'operation_category_changes', 'user_favorites', 'favorite_revert_stash']) {
     assert.deepEqual(await local.all(`PRAGMA table_info(${table})`), migration.prepare(`PRAGMA table_info(${table})`).all())
   }
@@ -528,12 +536,13 @@ test('Cloudflare migration and local initialization produce the same schema and 
     'SELECT * FROM linuxdo_login_states ORDER BY fingerprint',
     'SELECT * FROM linuxdo_registration_states ORDER BY fingerprint',
     'SELECT * FROM bookmark_recent_visits ORDER BY visited_at,bookmark_id',
-    'SELECT id,submitter_id FROM submissions ORDER BY id',
+    'SELECT id,submitter_id,rejection_reason FROM submissions ORDER BY id',
+    'SELECT * FROM user_inbox_messages ORDER BY id',
     'SELECT * FROM settings ORDER BY key',
     'SELECT * FROM categories ORDER BY id',
     'SELECT id,title,url,description,category_id,clicks,pinned,source_submission_id,created_by,icon_url FROM bookmarks ORDER BY id',
     'SELECT * FROM users ORDER BY id',
-    'SELECT id,name,description,permissions,is_system,is_default,bookmark_limit,comment_limit,favorite_limit,tag_limit FROM user_groups ORDER BY id',
+    'SELECT id,name,description,permissions,is_system,is_default,bookmark_limit,comment_limit,favorite_limit,tag_limit,tag_limit_unlimited FROM user_groups ORDER BY id',
     'SELECT * FROM user_group_members ORDER BY user_id,group_id',
     'SELECT * FROM bookmark_categories ORDER BY bookmark_id,category_id',
     'SELECT * FROM submission_categories ORDER BY submission_id,category_id',

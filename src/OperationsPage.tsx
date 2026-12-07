@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Clock3, History, LoaderCircle, RotateCcw, Search, ShieldCheck, X } from "lucide-react";
 import { api, messageOf } from "./api";
+import { bookmarkAuthor } from "./bookmark-authors";
 import { CategoryIcon, getFolderIcon } from "./folderIcons";
 import type { Category } from "./types";
 import type { OperationBookmark, OperationChange, OperationDetail, OperationList, OperationSummary } from "./types";
@@ -44,17 +45,18 @@ function bookmarkFields(bookmark: OperationBookmark | null): Record<string, stri
     "网址": bookmark.url,
     "自定义图标": bookmark.iconUrl || "自动获取",
     "介绍": bookmark.description || "未填写",
-    "所属文件夹": categories.map((category) => category.name).sort().join("、") || "未归档",
+    "所属文件夹": categories.map((category) => category.name).join("、") || "未归档",
     "全部书签置顶": bookmark.pinned ? "已置顶" : "未置顶",
     "文件夹内置顶": pinnedFolders.sort().join("、") || "未置顶",
     "标签": bookmark.tags.map((tag) => `#${tag.name}`).sort().join("、") || "未打标签",
-    "添加者": bookmark.createdBy ? `@${bookmark.createdBy}` : "未记录",
+    "添加者": bookmarkAuthor(bookmark) ?? "未记录",
     "编辑者": (bookmark.editedBy ?? []).map((name) => `@${name}`).join("、") || "暂无编辑记录",
   };
 }
 
 function BookmarkChange({ change, initiallyOpen }: { change: OperationChange; initiallyOpen: boolean }) {
-  const before = bookmarkFields(change.before);
+  const previous = change.reviewBefore ?? change.before;
+  const before = bookmarkFields(previous);
   const after = bookmarkFields(change.after);
   const fields = Object.keys({ ...before, ...after }).filter((field) => before[field] !== after[field]);
   const title = change.after?.title ?? change.before?.title ?? "书签";
@@ -62,7 +64,7 @@ function BookmarkChange({ change, initiallyOpen }: { change: OperationChange; in
     <details className="operations-bookmark-change" open={initiallyOpen ? true : undefined}>
       <summary>
         <span>{title}</span>
-        <small>{!change.before ? "新增" : !change.after ? "删除" : `${fields.length} 项变化`}</small>
+        <small>{change.reviewBefore ? "审核时编辑" : !previous ? "新增" : !change.after ? "删除" : `${fields.length} 项变化`}</small>
         <ChevronDown size={15} aria-hidden="true" />
       </summary>
       <div className="operations-change-content">
@@ -70,7 +72,7 @@ function BookmarkChange({ change, initiallyOpen }: { change: OperationChange; in
           {fields.map((field) => <div className="operations-field-change" key={field}>
             <h4>{field}</h4>
             <div className="operations-change-pair">
-              <div className="operations-before"><span className="operations-value-label">变更前</span><p>{change.before ? before[field] : "尚未创建"}</p></div>
+              <div className="operations-before"><span className="operations-value-label">{change.reviewBefore ? "原投稿" : "变更前"}</span><p>{previous ? before[field] : "尚未创建"}</p></div>
               <div className="operations-after"><span className="operations-value-label">变更后</span><p>{change.after ? after[field] : "已删除"}</p></div>
             </div>
           </div>)}

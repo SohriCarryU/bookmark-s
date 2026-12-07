@@ -204,7 +204,7 @@ test.describe('persisted accounts and settings', () => {
   async function updateLevelZeroPermissions(page: Page, add: boolean, pin: boolean) {
     await page.getByRole('button', { name: '编辑 0 级', exact: true }).click();
     const editor = page.getByRole('dialog', { name: '编辑 0 级', exact: true });
-    await editor.getByRole('checkbox', { name: '直接发布书签', exact: true }).setChecked(add);
+    await editor.getByRole('checkbox', { name: '无需审核添加书签', exact: true }).setChecked(add);
     await editor.getByRole('checkbox', { name: '置顶全部书签', exact: true }).setChecked(pin);
     const saved = page.waitForResponse(response => response.url().endsWith('/api/user-groups/group-level-0') && response.request().method() === 'PATCH');
     await editor.getByRole('button', { name: '保存用户组', exact: true }).click();
@@ -237,7 +237,8 @@ test.describe('persisted accounts and settings', () => {
       await page.getByRole('button', { name: '编辑 0 级', exact: true }).click();
       const editor = page.getByRole('dialog', { name: '编辑 0 级', exact: true });
       const fields = editor.getByRole('group', { name: '书签发布与整理', exact: true });
-      const publish = fields.getByRole('checkbox', { name: '直接发布书签', exact: true });
+      const publish = fields.getByRole('checkbox', { name: '无需审核添加书签', exact: true });
+      const submit = fields.getByRole('checkbox', { name: '需审核添加书签', exact: true });
       const comment = fields.getByRole('checkbox', { name: '发表评论', exact: true });
       const favorite = fields.getByRole('checkbox', { name: '收藏书签', exact: true });
       const publishLimit = fields.getByRole('spinbutton', { name: '累计直接发布书签' });
@@ -268,6 +269,8 @@ test.describe('persisted accounts and settings', () => {
       await expect(publishUnlimited).toBeDisabled();
       await expect(publishUnlimited).toHaveAttribute('aria-pressed', 'true');
       await publish.check();
+      await expect(submit).not.toBeChecked();
+      await submit.check();
       await publishUnlimited.click();
       await publishLimit.fill('2');
       await commentLimit.fill('3');
@@ -276,7 +279,9 @@ test.describe('persisted accounts and settings', () => {
       await edits.getByRole('checkbox', { name: '编辑书签简介' }).check();
       const addTags = edits.getByRole('checkbox', { name: '给书签添加标签' });
       const tagLimit = edits.getByRole('spinbutton', { name: '每条书签的标签上限' });
+      const tagUnlimited = edits.getByRole('button', { name: '每条书签的标签上限不限', exact: true });
       await expect(tagLimit).toBeDisabled();
+      await expect(tagUnlimited).toBeDisabled();
       await addTags.check();
       await tagLimit.fill('2');
       await page.setViewportSize({ width: 320, height: 900 });
@@ -290,6 +295,7 @@ test.describe('persisted accounts and settings', () => {
       await editor.getByRole('button', { name: '保存用户组', exact: true }).click();
       await expect(editor).toHaveCount(0);
       await page.getByRole('button', { name: '编辑 0 级', exact: true }).click();
+      await expect(submit).toBeChecked();
       await expect(publishLimit).toHaveValue('2');
       await expect(commentLimit).toHaveValue('3');
       await expect(favoriteLimit).toHaveValue('4');
@@ -351,15 +357,29 @@ test.describe('persisted accounts and settings', () => {
       await publishUnlimited.click();
       await commentUnlimited.click();
       await favoriteUnlimited.click();
+      await tagUnlimited.click();
+      await expect(tagLimit).toBeDisabled();
       await editor.getByRole('button', { name: '保存用户组', exact: true }).click();
       await expect(editor).toHaveCount(0);
       await page.getByRole('button', { name: '编辑 0 级', exact: true }).click();
-      for (const toggle of [publishUnlimited, commentUnlimited, favoriteUnlimited]) {
+      for (const toggle of [publishUnlimited, commentUnlimited, favoriteUnlimited, tagUnlimited]) {
         await expect(toggle).toBeEnabled();
         await expect(toggle).toHaveAttribute('aria-pressed', 'true');
       }
       await member.reload();
-      await expect(member.getByRole('row', { name: /0 级.*不限.*不限.*不限/ })).toBeVisible();
+      const matrix = member.getByRole('table', { name: '各等级权限' });
+      for (const label of ['无需审核添加书签', '发表评论', '收藏书签', '给书签添加标签']) {
+        await expect(matrix.getByRole('row', { name: new RegExp(`^${label}`) }).getByRole('cell').first()).toHaveText('不限');
+      }
+      await member.goto('/');
+      await member.getByRole('button', { name: `编辑 ${bookmark.title}`, exact: true }).click();
+      await expect(bookmarkEditor.getByText(/添加标签不限/)).toBeVisible();
+      const more = Array.from({ length: 13 }, (_, index) => `Extra tag ${index}`);
+      await bookmarkEditor.getByRole('textbox', { name: /标签/ }).fill(more.join(','));
+      await bookmarkEditor.getByRole('button', { name: '保存修改', exact: true }).click();
+      await expect(bookmarkEditor).toHaveCount(0);
+      const finalState: Bootstrap = await (await admin.get('/api/bootstrap')).json();
+      expect(finalState.bookmarks.find(item => item.id === bookmark.id)?.tags.length).toBe(15);
     } finally {
       expect((await admin.patch('/api/user-groups/group-level-0', { data: { permissions, quotas } })).ok()).toBeTruthy();
       await memberContext.close();
@@ -646,7 +666,7 @@ test.describe('persisted accounts and settings', () => {
       await guest.reload();
       await expect(guest.locator('.bookmark-card')).toHaveCount(0);
       await expect(guest.getByRole('textbox', { name: '搜索书签' })).toHaveCount(0);
-      await expect(guest.getByRole('button', { name: '分享一个书签', exact: true })).toHaveCount(0);
+      await expect(guest.getByRole('button', { name: '匿名提交', exact: true })).toHaveCount(0);
       const response = await guestContext.request.get('/api/bootstrap');
       expect(response.status()).toBe(200);
       const hidden: Bootstrap = await response.json();

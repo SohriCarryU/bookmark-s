@@ -187,9 +187,14 @@ test('Linux DO allows existing users in private mode and denies new, disabled an
   assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM users'))?.count, 1)
 })
 
-test('concurrent Linux DO signups for one identity establish one account and one group membership', async t => {
-  const { db, begin, callback, complete, changeProfile } = setup(t)
-  changeProfile({ id: 4989, username: 'ordinary-member', active: true })
+test('concurrent Linux DO signups for one identity establish one account and one initial level', async t => {
+  const { db, begin, callback, complete, changeProfile, request, loginOwner } = setup(t)
+  const owner = await loginOwner()
+  assert.equal((await request('/api/settings/auth', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: owner },
+    body: JSON.stringify({ initialLevelMode: 'match' }),
+  })).status, 200)
+  changeProfile({ id: 4989, username: 'ordinary-member', active: true, trust_level: 4 })
   const flows = await Promise.all([begin(), begin()])
   const authorized = await Promise.all(flows.map(flow => callback(flow)))
   for (const result of authorized) {
@@ -201,8 +206,63 @@ test('concurrent Linux DO signups for one identity establish one account and one
   assert.equal(finished.filter(response => cookie(response, 'bookmark_s_session')).length, 1)
   const stored = await db.all<{ username: string; linuxdo_id: string }>('SELECT username,linuxdo_id FROM users')
   assert.deepEqual(stored.map(record => ({ ...record })), [{ username: 'ordinary-member', linuxdo_id: '4989' }])
-  assert.equal((await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM effective_user_group_members WHERE group_id = 'group-level-0'"))?.count, 1)
+  assert.equal((await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM effective_user_group_members WHERE group_id = 'group-level-3'"))?.count, 1)
+  assert.deepEqual((await db.all<{ level: number }>('SELECT level FROM user_levels')).map(row => row.level), [3])
   assert.equal((await db.get<{ count: number }>('SELECT COUNT(*) AS count FROM user_group_members'))?.count, 0)
+})
+
+for (const [mode, samples] of [
+  ['match', [[0, 0], [1, 1], [2, 2], [3, 3], [4, 3], [undefined, 0], ['4', 0]]],
+  ['minus-one', [[0, 0], [1, 0], [2, 1], [3, 2], [4, 3], [-1, 0], [2.5, 0]]],
+] as const) {
+  test(`Linux DO new account levels follow the ${mode} policy and the verified trust level`, async t => {
+    const { request, register, loginOwner, changeProfile } = setup(t)
+    const owner = await loginOwner()
+    const saved = await request('/api/settings/auth', {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: owner },
+      body: JSON.stringify({ initialLevelMode: mode }),
+    })
+    assert.equal(saved.status, 200)
+    assert.equal((await saved.json()).initialLevelMode, mode)
+    for (const [index, [trustLevel, expected]] of samples.entries()) {
+      changeProfile({ id: 6000 + index, username: `level-test-${index}`, active: true, trust_level: trustLevel })
+      const completed = await register()
+      const { user } = await completed.json()
+      assert.deepEqual(user.groups.map((group: { id: string }) => group.id), [`group-level-${expected}`])
+      assert.equal(user.role, 'user')
+      const session = cookie(completed, 'bookmark_s_session')!
+      const progress = await (await request('/api/me/level', { headers: { Cookie: session } })).json()
+      assert.equal(progress.level, expected)
+      assert.equal(progress.approvedSites, 0)
+    }
+  })
+}
+
+test('initial levels use the policy at registration completion and apply only to new accounts', async t => {
+  const { begin, callback, complete, changeProfile, request, loginOwner } = setup(t)
+  const owner = await loginOwner()
+  const patchMode = (mode: string) => request('/api/settings/auth', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: owner },
+    body: JSON.stringify({ initialLevelMode: mode }),
+  })
+  const authorization = await callback(await begin())
+  assert.equal(authorization.headers.get('Location'), '/?linuxdo=register')
+  assert.equal((await complete(authorization, { password: accountPassword, trust_level: 4 })).status, 400)
+  assert.equal((await complete(authorization, { password: accountPassword, level: 4 })).status, 400)
+  assert.equal((await patchMode('match')).status, 200)
+  // The pending authorization retains the profile originally verified by the provider.
+  changeProfile({ id: 4987, username: 'Reno_Dev', active: true, trust_level: 0 })
+  const completed = await complete(authorization)
+  assert.equal(completed.status, 201)
+  const { user } = await completed.json()
+  assert.equal(user.groups[0].id, 'group-level-3')
+  assert.equal((await patchMode('zero')).status, 200)
+  const login = await callback(await begin())
+  assert.equal(login.headers.get('Location'), '/?linuxdo=success')
+  const session = cookie(login, 'bookmark_s_session')!
+  const result = await (await request('/api/bootstrap', { headers: { Cookie: session } })).json()
+  assert.equal(result.user.id, user.id)
+  assert.equal(result.levelProgress.level, 3)
 })
 
 test('a stale Linux DO form cannot configure another identity authorized in the same browser', async t => {
@@ -264,16 +324,19 @@ test('only site settings managers can independently control Linux DO login and r
   })
   assert.equal((await patch({ signupEnabled: false })).status, 401)
   assert.equal((await patch({ signupEnabled: '0' }, owner)).status, 400)
+  assert.equal((await patch({ initialLevelMode: 'level-four' }, owner)).status, 400)
+  assert.equal((await patch({ initialLevelMode: false }, owner)).status, 400)
   assert.equal((await patch({ configured: false }, owner)).status, 400)
   const existing = await register()
   const member = cookie(existing, 'bookmark_s_session')!
   assert.ok(member)
   assert.equal((await patch({ signupEnabled: false }, member)).status, 403)
+  assert.equal((await patch({ initialLevelMode: 'match' }, member)).status, 403)
   assert.equal((await request(settingsPath, { headers: { Cookie: member } })).status, 403)
   assert.equal((await (await request('/api/bootstrap')).json()).linuxDoSettings, undefined)
 
   const closed = await patch({ signupEnabled: false }, owner)
-  assert.deepEqual(await closed.json(), { configured: true, loginEnabled: true, signupEnabled: false })
+  assert.deepEqual(await closed.json(), { configured: true, loginEnabled: true, signupEnabled: false, initialLevelMode: 'zero' })
   assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=success')
   changeProfile({ id: 4988, username: 'new-member', active: true })
   assert.equal((await callback(await begin())).headers.get('Location'), '/?linuxdo=signup-closed')
@@ -281,7 +344,7 @@ test('only site settings managers can independently control Linux DO login and r
   const pending = await begin('github')
   const before = calls()
   const disabled = await patch({ loginEnabled: false, signupEnabled: true }, owner)
-  assert.deepEqual(await disabled.json(), { configured: true, loginEnabled: false, signupEnabled: true })
+  assert.deepEqual(await disabled.json(), { configured: true, loginEnabled: false, signupEnabled: true, initialLevelMode: 'zero' })
   assert.equal((await (await request('/api/bootstrap')).json()).loginProviders, undefined)
   assert.equal((await request(startPath)).status, 404)
   assert.equal((await callback(pending)).headers.get('Location'), '/?linuxdo=unavailable&loginBookmark=github')

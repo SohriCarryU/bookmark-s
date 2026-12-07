@@ -1,3 +1,5 @@
+import type { PermissionKey } from "./permissions.js";
+
 export type EarnedLevel = 0 | 1 | 2 | 3;
 export type UserLevel = EarnedLevel | 4;
 
@@ -21,12 +23,14 @@ export type LevelProgress = {
   favoriteCount: number;
   publishedBookmarks?: number;
   quotasByLevel?: GroupQuotas[];
+  permissionsByLevel?: PermissionKey[][];
 };
 
-export const maxBookmarkTags = 12;
+export const defaultBookmarkTagLimit = 12;
+export const maxTagsPerRequest = 100;
 export const quotaKeys = ["bookmarks", "comments", "favorites", "tags"] as const;
 export type QuotaKey = (typeof quotaKeys)[number];
-export type GroupQuotas = Record<Exclude<QuotaKey, "tags">, number | null> & { tags: number };
+export type GroupQuotas = Record<QuotaKey, number | null>;
 
 export function formatQuota(limit: number | null, unit: "条" | "个") {
   return limit === null ? "不限" : `${limit.toLocaleString("zh-CN")} ${unit}`;

@@ -276,7 +276,7 @@ test('user search filters names and roles while deletion preserves history and i
   assert.equal((await request(`/api/users/${secondAdmin.id}`, 'DELETE', undefined, adminCookie)).status, 403)
   assert.equal((await request(`/api/users/${alice.id}`, 'DELETE', undefined, cookie)).status, 403)
   assert.equal((await request(`/api/users/${alice.id}`, 'DELETE')).status, 401)
-  await setGroupPermissions(db, ['add_bookmarks'])
+  await setGroupPermissions(db, ['add_bookmarks', 'submit_bookmarks'])
   const bookmark = (await (await request('/api/bookmarks', 'POST', input, cookie)).json()).bookmark
   const submission = (await (await request('/api/submissions', 'POST', { ...input, url: 'https://alice-pending.example' }, cookie)).json()).submission
   assert.equal((await request(`/api/users/${alice.id}`, 'DELETE', undefined, owner)).status, 200)
@@ -328,22 +328,134 @@ test('private mode returns an empty anonymous bootstrap and blocks every content
   assert.equal((await (await request('/api/bootstrap')).json()).bookmarks.length, 21)
 })
 
+test('submission review permissions are scoped by author and results go only to the submitter', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const author = await createUser(owner)
+  const member = await login(author.username, password)
+  async function reviewer(username: string, permission: string) {
+    const group = await request('/api/user-groups', 'POST', { name: username, permissions: [permission] }, owner)
+    assert.equal(group.status, 201)
+    await createUser(owner, username, { groupIds: [(await group.json()).group.id] })
+    return login(username, password)
+  }
+  const userReviewer = await reviewer('member-reviewer', 'review_user_submissions')
+  const anonymousReviewer = await reviewer('anonymous-reviewer', 'review_anonymous_submissions')
+  async function submit(name: string, cookie?: string) {
+    const result = await request('/api/submissions', 'POST', { ...input, title: name, url: `https://${name}.example` }, cookie)
+    assert.equal(result.status, 201)
+    return (await result.json()).submission.id as string
+  }
+  const signedId = await submit('member-submission', member)
+  const approvedId = await submit('to-approve', member)
+  const guestId = await submit('guest-submission')
+  const review = (id: string, action: string, actor: string, body?: object) => request(`/api/submissions/${id}/${action}`, 'POST', body, actor)
+  const list = async (cookie: string) => (await (await request('/api/submissions', 'GET', undefined, cookie)).json()).submissions
+    .map((item: { id: string }) => item.id).sort()
+  assert.deepEqual(await list(userReviewer), [signedId, approvedId].sort())
+  assert.deepEqual(await list(anonymousReviewer), [guestId])
+  for (const action of ['approve', 'reject']) {
+    assert.equal((await review(signedId, action, anonymousReviewer)).status, 404)
+    assert.equal((await review(guestId, action, userReviewer)).status, 404)
+    assert.equal((await review(signedId, action, member)).status, 403)
+  }
+  for (const reason of [undefined, '  ', 'a'.repeat(501)]) {
+    assert.equal((await review(signedId, 'reject', userReviewer, { reason })).status, 400)
+  }
+  const decisions = await Promise.all([
+    review(signedId, 'reject', userReviewer, { reason: '  链接无法打开。\n请检查后重新提交。  ' }),
+    review(signedId, 'reject', userReviewer, { reason: '  链接无法打开。\n请检查后重新提交。  ' }),
+  ])
+  assert.deepEqual(decisions.map(result => result.status).sort(), [200, 409])
+  assert.equal((await review(guestId, 'reject', anonymousReviewer)).status, 200)
+  assert.equal((await review(approvedId, 'approve', userReviewer)).status, 200)
+  const inbox = async (cookie: string) => (await (await request('/api/me/inbox', 'GET', undefined, cookie)).json()).messages
+  assert.equal((await request('/api/me/inbox')).status, 401)
+  assert.equal((await request('/api/me/inbox/read', 'POST')).status, 401)
+  assert.deepEqual(await inbox(owner), [])
+  assert.deepEqual(await inbox(userReviewer), [])
+  assert.deepEqual(await inbox(anonymousReviewer), [])
+  const messages = await inbox(member)
+  assert.equal(messages.length, 2)
+  assert.ok(messages.some((item: { subject: string; body: string }) => item.subject === '书签审核未通过' && item.body.includes('链接无法打开。\n请检查后重新提交。')))
+  assert.ok(messages.some((item: { subject: string; body: string }) => item.subject === '书签审核通过' && item.body.includes('to-approve')))
+  assert.ok(messages.every((item: { readAt: string | null }) => item.readAt === null))
+  assert.deepEqual((await (await request(`/api/me/inbox?before=${messages[0].id}`, 'GET', undefined, userReviewer)).json()).messages, [])
+  assert.equal((await request('/api/me/inbox/read', 'POST', undefined, userReviewer)).status, 200)
+  const unread = async () => (await (await request('/api/bootstrap', 'GET', undefined, member)).json()).unreadInboxCount
+  assert.equal(await unread(), 2)
+  assert.equal((await request('/api/me/inbox/read', 'POST', undefined, member)).status, 200)
+  assert.equal(await unread(), 0)
+  const operation = await db.get<{ id: string }>("SELECT id FROM operations WHERE action = 'approve'")
+  assert.equal((await request(`/api/operations/${operation!.id}/revert`, 'POST', undefined, owner)).status, 200)
+  assert.ok((await inbox(member)).some((item: { subject: string }) => item.subject === '书签回到待审核'))
+  assert.equal(await unread(), 1)
+  assert.equal((await request(`/api/users/${author.id}`, 'DELETE', undefined, owner)).status, 200)
+  assert.deepEqual(await db.all('SELECT id FROM user_inbox_messages'), [])
+})
+
+test('anonymous submissions omit the author even when logged in and respect private site access', async t => {
+  const { db, request, login, createUser } = setup()
+  t.after(() => db.close())
+  const owner = await login()
+  const reader = await createUser(owner)
+  const member = await login(reader.username, password)
+  await setGroupPermissions(db, [])
+  assert.equal((await request('/api/submissions', 'POST', input, member)).status, 403)
+  const anonymousPath = '/api/submissions/anonymous'
+  const response = await request(anonymousPath, 'POST', { ...input, createdBy: reader.username, submitter_id: reader.id }, member)
+  assert.equal(response.status, 201)
+  const { submission } = await response.json()
+  assert.equal(submission.createdBy, null)
+  const stored = await db.get<{ created_by: string | null; submitter_id: string | null }>(
+    'SELECT created_by,submitter_id FROM submissions WHERE id = ?', [submission.id],
+  )
+  assert.deepEqual({ ...stored }, { created_by: null, submitter_id: null })
+  const approval = await request(`/api/submissions/${submission.id}/approve`, 'POST', undefined, owner)
+  assert.equal(approval.status, 200)
+  const { bookmark } = await approval.json()
+  assert.equal(bookmark.anonymousContributor, true)
+  assert.equal(bookmark.createdBy, null)
+  const progress = await (await request('/api/me/level', 'GET', undefined, member)).json()
+  assert.equal(progress.approvedSites, 0)
+  assert.deepEqual((await (await request('/api/me/inbox', 'GET', undefined, member)).json()).messages, [])
+
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private' }, owner)).status, 200)
+  const privateInput = { ...input, url: 'https://private-anonymous.example' }
+  assert.equal((await request(anonymousPath, 'POST', privateInput)).status, 401)
+  assert.equal((await request(anonymousPath, 'POST', privateInput, member)).status, 403)
+  await setGroupPermissions(db, ['submit_bookmarks'])
+  const privateSubmission = await request(anonymousPath, 'POST', privateInput, member)
+  assert.equal(privateSubmission.status, 201)
+  assert.equal((await privateSubmission.json()).submission.createdBy, null)
+})
+
 test('recommendations bind signed-in authors and preserve them through approval without leaking pending tags', async t => {
   const { db, request, login, createUser } = setup()
   t.after(() => db.close())
   const owner = await login()
   const reader = await createUser(owner)
   const cookie = await login(reader.username, password)
+  assert.equal((await request('/api/bookmarks', 'POST', input, cookie)).status, 403)
+  assert.equal((await request('/api/submissions', 'GET', undefined, cookie)).status, 403)
   const anonymous = await (await request('/api/submissions', 'POST', { ...input, url: 'https://anonymous.example', createdBy: 'forged' })).json()
   assert.equal(anonymous.submission.createdBy, null)
   const member = await (await request('/api/submissions', 'POST', { ...input, tags: ['secret pending tag'], createdBy: 'admin' }, cookie)).json()
   assert.equal(member.submission.createdBy, 'reader')
+  assert.equal(member.submission.status, 'pending')
+  assert.equal((await request(`/api/submissions/${member.submission.id}/approve`, 'POST', undefined, cookie)).status, 403)
   const before = await (await request('/api/bootstrap', 'GET', undefined, cookie)).json()
+  assert.ok(before.bookmarks.every((bookmark: { url: string }) => bookmark.url !== input.url))
   assert.ok(before.tags.every((tag: { name: string }) => tag.name !== 'secret pending tag'))
   const approved = await (await request(`/api/submissions/${member.submission.id}/approve`, 'POST', undefined, owner)).json()
   assert.equal(approved.bookmark.createdBy, 'reader')
   const anonymousApproved = await (await request(`/api/submissions/${anonymous.submission.id}/approve`, 'POST', undefined, owner)).json()
   assert.equal(anonymousApproved.bookmark.createdBy, null)
+  assert.equal((await request('/api/user-groups/group-level-0', 'PATCH', { permissions: ['add_bookmarks'] }, owner)).status, 200)
+  const direct = { ...input, url: 'https://direct-only.example' }
+  assert.equal((await request('/api/submissions', 'POST', direct, cookie)).status, 403)
+  assert.equal((await request('/api/bookmarks', 'POST', direct, cookie)).status, 201)
   const adminAdded = await (await request('/api/bookmarks', 'POST', { ...input, url: 'https://admin.example' }, owner)).json()
   assert.equal(adminAdded.bookmark.createdBy, 'admin')
 })
@@ -627,7 +739,7 @@ test('legacy account and bookmark data survives removal of the regular user grou
     assert.equal((await db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'site_mode'"))?.value, 'private')
     assert.equal(await db.get("SELECT id FROM user_groups WHERE id = 'group-user'"), undefined)
     assert.equal((await db.get<{ group_id: string }>("SELECT group_id FROM effective_user_group_members WHERE user_id = 'legacy'"))?.group_id, 'group-level-0')
-    assert.equal((await db.get<{ permissions: string }>("SELECT permissions FROM user_groups WHERE id = 'group-level-0'"))?.permissions, '[]')
+    assert.equal((await db.get<{ permissions: string }>("SELECT permissions FROM user_groups WHERE id = 'group-level-0'"))?.permissions, '["submit_bookmarks"]')
     db.close()
     db = createSqliteDatabase(filename)
     assert.equal(await db.get("SELECT id FROM user_groups WHERE id = 'group-user'"), undefined)
@@ -712,7 +824,7 @@ test('editable level quotas apply immediately and count only successful direct p
   const member = await login(reader.username, password)
   const group = '/api/user-groups/group-level-0'
   const quotas = { bookmarks: 1, comments: 2, favorites: 1, tags: 12 }
-  const changed = await request(group, 'PATCH', { permissions: ['add_bookmarks'], quotas }, owner)
+  const changed = await request(group, 'PATCH', { permissions: ['add_bookmarks', 'submit_bookmarks'], quotas }, owner)
   assert.equal(changed.status, 200)
   assert.deepEqual((await changed.json()).group.quotas, quotas)
   for (const invalid of [{ comments: -1 }, { favorites: 'unlimited' }, { bookmarks: 1.5 }, { unknown: 2 }]) {
@@ -788,7 +900,7 @@ test('the level tag limit governs single and batch additions without removing ex
   }, owner)
   assert.equal(updated.status, 200)
   assert.equal((await updated.json()).group.quotas.tags, 2)
-  for (const tags of [-1, 13, 1.5, null, '2']) {
+  for (const tags of [-1, 13, 1.5, '2']) {
     assert.equal((await request(group, 'PATCH', { quotas: { tags } }, owner)).status, 400)
   }
   async function create(name: string, tags: string[]) {
@@ -825,4 +937,31 @@ test('the level tag limit governs single and batch additions without removing ex
   assert.equal((await edit({ addTags: ['Over the limit'] })).status, 409)
   assert.equal((await edit({ removeTags: ['Replacement'] })).status, 200)
   assert.equal((await readTags(first)).length, 2)
+
+  assert.equal((await request(group, 'PATCH', {
+    permissions: ['manage_groups', 'add_bookmark_tags', 'remove_bookmark_tags'], quotas: { tags: 12 },
+  }, owner)).status, 200)
+  assert.equal((await request('/api/user-groups/group-level-1', 'PATCH', { quotas: { tags: null } }, member)).status, 403)
+  const manyTags = Array.from({ length: 13 }, (_, index) => `Unlimited ${index}`)
+  assert.equal((await edit({ addTags: manyTags })).status, 409)
+  assert.equal((await readTags(first)).length, 2)
+
+  const unlimited = await request(group, 'PATCH', { quotas: { tags: null } }, owner)
+  assert.equal(unlimited.status, 200)
+  assert.equal((await unlimited.json()).group.quotas.tags, null)
+  const progress = await (await request('/api/me/level', 'GET', undefined, member)).json()
+  assert.equal(progress.quotasByLevel[0].tags, null)
+  assert.equal((await edit({ addTags: manyTags })).status, 200)
+  const unlimitedBatch = await request('/api/bookmarks/batch-tags', 'POST', {
+    mode: 'add', tags: ['Unlimited batch'], bookmarkIds: [first, second],
+  }, member)
+  assert.equal(unlimitedBatch.status, 200)
+  assert.equal((await readTags(first)).length, 16)
+  assert.deepEqual(await readTags(second), ['Unlimited batch'])
+  assert.equal((await request(group, 'PATCH', { quotas: { tags: 12 } }, owner)).status, 200)
+  assert.equal((await edit({ addTags: ['Cannot add now'] })).status, 409)
+  assert.equal((await edit({ removeTags: ['Unlimited batch'] })).status, 200)
+  assert.equal((await readTags(first)).length, 15)
+  assert.equal((await request(group, 'PATCH', { permissions: ['remove_bookmark_tags'], quotas: { tags: null } }, owner)).status, 200)
+  assert.equal((await edit({ addTags: ['Still needs permission'] })).status, 403)
 })

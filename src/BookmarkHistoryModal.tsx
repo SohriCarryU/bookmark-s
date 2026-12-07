@@ -40,19 +40,20 @@ function values(bookmark: OperationBookmark | null): Record<string, string> {
 }
 
 function Version({ version, initiallyOpen }: { version: BookmarkHistoryVersion; initiallyOpen: boolean }) {
-  const before = values(version.before);
+  const previous = version.reviewBefore ?? version.before;
+  const before = values(previous);
   const after = values(version.after);
   const fields = Object.keys({ ...before, ...after }).filter((field) => before[field] !== after[field]);
-  const state = !version.before ? "新增" : !version.after ? "删除" : fields.length ? `${fields.length} 项变化` : "无内容变化";
+  const state = !previous ? "新增" : !version.after ? "删除" : fields.length ? `${fields.length} 项变化` : "无内容变化";
   return <details className="bookmark-history-version" open={initiallyOpen ? true : undefined}>
     <summary>
-      <div className="bookmark-history-version-heading"><strong>{actionNames[version.action] ?? "书签变更"}</strong><span>{state}</span></div>
+      <div className="bookmark-history-version-heading"><strong>{version.reviewBefore ? "审核时编辑" : actionNames[version.action] ?? "书签变更"}</strong><span>{state}</span></div>
       <div className="bookmark-history-version-meta"><span>@{version.actorName}</span><time dateTime={version.createdAt}>{displayTime(version.createdAt)}</time></div>
       <ChevronDown size={16} aria-hidden="true" />
     </summary>
     <div className="bookmark-history-changes">
       {fields.length ? fields.map((field) => <div className="bookmark-history-change" key={field}>
-        <h3>{field}</h3><div><p><span>变更前</span>{version.before ? before[field] : "尚未创建"}</p><p><span>变更后</span>{version.after ? after[field] : "已删除"}</p></div>
+        <h3>{field}</h3><div><p><span>{version.reviewBefore ? "原投稿" : "变更前"}</span>{previous ? before[field] : "尚未创建"}</p><p><span>变更后</span>{version.after ? after[field] : "已删除"}</p></div>
       </div>) : <p className="bookmark-history-empty-change">这条记录没有可展示的内容变化。</p>}
     </div>
   </details>;

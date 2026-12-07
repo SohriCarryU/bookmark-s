@@ -1,17 +1,25 @@
 import { useState } from "react";
 import { Award, Bookmark, Check, Globe2, MessageCircle, RefreshCw, ThumbsUp } from "lucide-react";
 import { formatQuota, levelLimits, levelTasks, type LevelProgress } from "../shared/user-levels";
+import LevelPermissionTable from "./LevelPermissionTable";
 import "./settings.css";
 import "./levels.css";
 
 const format = new Intl.NumberFormat("zh-CN");
 
-export default function LevelsPage({ progress, canPublish, onShare, onRefresh }: { progress: LevelProgress; canPublish: boolean; onShare: () => void; onRefresh: () => Promise<void> }) {
+export default function LevelsPage({ progress, canPublish, canSubmit, onShare, onRefresh }: {
+  progress: LevelProgress;
+  canPublish: boolean;
+  canSubmit: boolean;
+  onShare: () => void;
+  onRefresh: () => Promise<void>;
+}) {
   const [refreshing, setRefreshing] = useState(false);
   const { level, approvedSites, commentLikes, favoriteCount, publishedBookmarks = 0 } = progress;
   const quotasByLevel = progress.quotasByLevel ?? levelLimits.map((entry) => ({ ...entry, bookmarks: null }));
   const limits = level === 4 ? null : quotasByLevel[level];
   const favoriteLimit = limits?.favorites ?? null;
+  const submitButton = canSubmit && <button type="button" className="secondary-button" onClick={onShare}><Globe2 size={15} />提交书签</button>;
   async function refresh() {
     setRefreshing(true);
     try { await onRefresh(); }
@@ -20,7 +28,7 @@ export default function LevelsPage({ progress, canPublish, onShare, onRefresh }:
   return <div className="settings-page levels-page">
     <header className="settings-page-heading">
       <span className="settings-heading-icon"><Award size={24} aria-hidden="true" /></span>
-      <div><h1>等级与权限</h1><p>{limits ? "查看当前额度和升级进度。" : "当前用户组使用额度不限。"}</p></div>
+      <div><h1>等级与权限</h1><p>{limits ? "查看当前额度和升级进度。" : "查看当前额度和各等级权限。"}</p></div>
     </header>
 
     <dl className="levels-overview">
@@ -34,7 +42,7 @@ export default function LevelsPage({ progress, canPublish, onShare, onRefresh }:
       <div className="levels-section-heading">
         <h2 id="levels-progress">升级进度</h2>
         <div className="levels-actions">
-          {level < 3 && <button type="button" className="secondary-button" onClick={onShare}><Globe2 size={15} />提交书签</button>}
+          {submitButton}
           <button type="button" className="icon-button" aria-label="刷新升级进度" title="刷新升级进度" disabled={refreshing} onClick={() => void refresh()}>
             <RefreshCw size={15} className={refreshing ? "spin" : undefined} />
           </button>
@@ -65,17 +73,9 @@ export default function LevelsPage({ progress, canPublish, onShare, onRefresh }:
       <p className="levels-note">累计通过审核 {format.format(approvedSites)} 条书签，收到 {format.format(commentLikes)} 个有效评论赞。</p>
     </section>}
 
-    <section className="settings-card" aria-labelledby="levels-permissions">
-      <div className="levels-section-heading"><h2 id="levels-permissions">各等级额度</h2></div>
-      <table className="levels-table">
-        <thead><tr><th scope="col">等级</th><th scope="col">单条书签评论</th><th scope="col">个人收藏</th><th scope="col">累计直接发布</th></tr></thead>
-        <tbody>{quotasByLevel.map((entry, index) => <tr className={index === level ? "current" : undefined} key={index}>
-          <th scope="row">{index} 级 {index === level && <span className="settings-badge">当前</span>}</th>
-          <td>{formatQuota(entry.comments, "条")}</td><td>{formatQuota(entry.favorites, "个")}</td><td>{formatQuota(entry.bookmarks, "个")}</td>
-        </tr>)}
-          {!limits && <tr className="current"><th scope="row">4 级 <span className="settings-badge">当前</span></th><td>不限</td><td>不限</td><td>不限</td></tr>}
-        </tbody>
-      </table>
+    <section className="settings-card levels-permissions-card" aria-labelledby="levels-permissions">
+      <div className="levels-section-heading"><h2 id="levels-permissions">各等级权限</h2>{!limits && submitButton}</div>
+      <LevelPermissionTable level={level} quotasByLevel={progress.quotasByLevel} permissionsByLevel={progress.permissionsByLevel} />
     </section>
   </div>;
 }

@@ -1,6 +1,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { Database, Statement } from './db.js'
-import { bookmarkCommentsMigrationSql, bookmarkCommentLikesMigrationSql, bookmarkVotesMigrationSql, accountManagementMigrationSql, userLevelsMigrationSql, revokedSessionsMigrationSql, linuxDoLoginMigrationSql, recentVisitsMigrationSql, levelGroupsMigrationSql, removeRegularGroupMigrationSql, nsfwPreferencesMigrationSql, groupQuotasMigrationSql, bookmarkTagQuotasMigrationSql, registrationMethodsMigrationSql, registrationSetupMigrationSql } from './schema.js'
+import { bookmarkReviewAndInboxMigrationSql, bookmarkSubmissionPermissionsMigrationSql, linuxDoInitialLevelsMigrationSql } from './schema.js'
+import { bookmarkCommentsMigrationSql, bookmarkCommentLikesMigrationSql, bookmarkVotesMigrationSql, accountManagementMigrationSql, userLevelsMigrationSql, revokedSessionsMigrationSql, linuxDoLoginMigrationSql, recentVisitsMigrationSql, levelGroupsMigrationSql, removeRegularGroupMigrationSql, nsfwPreferencesMigrationSql, groupQuotasMigrationSql, bookmarkTagQuotasMigrationSql, registrationMethodsMigrationSql, registrationSetupMigrationSql, unlimitedBookmarkTagsMigrationSql } from './schema.js'
 import { schemaSql, seedSql, tagsMigrationSql, accountsMigrationSql, sitePermissionsMigrationSql, collectionsMigrationSql, operationsMigrationSql, categoryOperationsMigrationSql, personalFavoritesMigrationSql, bookmarkIconsMigrationSql, userGroupsMigrationSql, scopedPinPermissionsMigrationSql, groupSitePermissionsMigrationSql } from './schema.js'
 
 export function createSqliteDatabase(filename: string): Database & { close(): void } {
@@ -270,6 +271,46 @@ export function createSqliteDatabase(filename: string): Database & { close(): vo
   if (!registrationSetupMigrated) {
     try {
       sqlite.exec(`BEGIN IMMEDIATE; ${registrationSetupMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const unlimitedBookmarkTagsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0028_unlimited_bookmark_tags'").get()
+  if (!unlimitedBookmarkTagsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${unlimitedBookmarkTagsMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const bookmarkSubmissionPermissionsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0029_bookmark_submission_permissions'").get()
+  if (!bookmarkSubmissionPermissionsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkSubmissionPermissionsMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const bookmarkReviewAndInboxMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0030_bookmark_review_and_inbox'").get()
+  if (!bookmarkReviewAndInboxMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${bookmarkReviewAndInboxMigrationSql} COMMIT;`)
+    } catch (error) {
+      sqlite.exec('ROLLBACK')
+      sqlite.close()
+      throw error
+    }
+  }
+  const linuxDoInitialLevelsMigrated = sqlite.prepare("SELECT value FROM settings WHERE key = 'migration_0031_linuxdo_initial_levels'").get()
+  if (!linuxDoInitialLevelsMigrated) {
+    try {
+      sqlite.exec(`BEGIN IMMEDIATE; ${linuxDoInitialLevelsMigrationSql} COMMIT;`)
     } catch (error) {
       sqlite.exec('ROLLBACK')
       sqlite.close()

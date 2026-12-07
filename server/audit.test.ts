@@ -25,7 +25,7 @@ type Operation = {
 }
 type Detail = {
   operation: Operation
-  changes: Array<{ before: Bookmark | null; after: Bookmark | null }>
+  changes: Array<{ before: Bookmark | null; after: Bookmark | null; reviewBefore?: Bookmark }>
   canRevert: boolean
   revertReason: string | null
 }
@@ -462,6 +462,7 @@ test('edited approval records one operation and reverting it restores the origin
     categoryIds: ['learning', 'design'], tags: ['Reviewed audit tag'], iconUrl: 'https://icons.example.com/reviewed.svg',
   }
   const approved = await mutate(owner, 'approve', `/api/submissions/${submission.id}/approve`, 'POST', review)
+  const bookmarkId = approved.result.bookmark.id
   assert.equal(approved.operation.actorName, 'admin')
   assert.equal(approved.result.bookmark.createdBy, 'submitter')
   assert.equal(approved.result.bookmark.title, review.title)
@@ -470,19 +471,41 @@ test('edited approval records one operation and reverting it restores the origin
   assert.deepEqual(approved.result.bookmark.categoryIds, review.categoryIds)
   assert.deepEqual(approved.result.bookmark.tags.map((tag: { name: string }) => tag.name), review.tags)
   assert.equal(approved.result.bookmark.iconUrl, review.iconUrl)
+  assert.deepEqual(approved.result.bookmark.editedBy, ['admin'])
+  assert.equal((await db.get<{ username: string }>('SELECT username FROM bookmark_editors WHERE bookmark_id = ?', [bookmarkId]))?.username, 'admin')
   const snapshots = await detail(approved.operation.id, owner)
   assert.equal(snapshots.changes[0].before, null)
+  assert.equal(snapshots.changes[0].reviewBefore?.title, submission.title)
+  assert.deepEqual(snapshots.changes[0].reviewBefore?.tags, submission.tags)
   assert.equal(snapshots.changes[0].after?.createdBy, 'submitter')
   assert.equal(snapshots.changes[0].after?.title, review.title)
   assert.equal(snapshots.changes[0].after?.iconUrl, review.iconUrl)
+  const history = await (await request(`/api/bookmarks/${bookmarkId}/history`, 'GET', undefined, owner)).json()
+  assert.equal(history.versions.length, 1)
+  assert.equal(history.versions[0].actorName, 'admin')
+  assert.equal(history.versions[0].reviewBefore.url, submission.url)
+  assert.equal(history.versions[0].after.url, review.url)
+
+  // Older approvals recorded the edit in the audit snapshots without a bookmark editor row.
+  await db.batch([
+    { sql: 'DELETE FROM bookmark_editors WHERE bookmark_id = ?', params: [bookmarkId] },
+    { sql: "UPDATE operation_changes SET after_json = json_set(after_json,'$.editedBy',json('[]'),'$._editorDetails',json('[]')) WHERE operation_id = ?",
+      params: [approved.operation.id] },
+  ])
+  assert.deepEqual((await bookmark(bookmarkId, owner))?.editedBy, ['admin'])
+  assert.equal((await detail(approved.operation.id, owner)).canRevert, true)
   await mutate(owner, 'revert', `/api/operations/${approved.operation.id}/revert`, 'POST')
   assert.equal(await bookmark(approved.result.bookmark.id, owner), undefined)
   const inbox = await (await request('/api/submissions', 'GET', undefined, owner)).json()
   assert.deepEqual(inbox.submissions.find((item: Submission) => item.id === submission.id), submission)
-  const approvedAgain = await mutate(owner, 'approve', `/api/submissions/${submission.id}/approve`, 'POST')
+  const approvedAgain = await mutate(owner, 'approve', `/api/submissions/${submission.id}/approve`, 'POST', {
+    ...input, title: `  ${input.title}  `, url: 'https://AUDIT.example:443/', tags: ['AUDIT ORIGINAL', 'audit original'], iconUrl: null,
+  })
   assert.equal(approvedAgain.result.bookmark.createdBy, 'submitter')
   assert.deepEqual(approvedAgain.result.bookmark.categoryIds, input.categoryIds)
   assert.deepEqual(approvedAgain.result.bookmark.tags, submission.tags)
+  assert.deepEqual(approvedAgain.result.bookmark.editedBy, [])
+  assert.equal((await detail(approvedAgain.operation.id, owner)).changes[0].reviewBefore, undefined)
 })
 
 for (const outcome of ['approve', 'reject'] as const) {

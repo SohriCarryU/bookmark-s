@@ -38,13 +38,14 @@
 .settings-form-footer { display: flex; justify-content: flex-end; margin-top: 18px; }
 .settings-badge { display: inline-flex; flex-shrink: 0; color: #7c936a; background: #edf3e6; border-radius: 5px; padding: 3px 6px; font-size: 11px; line-height: 1.5; font-weight: 400; }
 .settings-permissions { display: flex; flex-direction: column; }
-.settings-registration { margin-top: 20px; padding-top: 17px; border-top: 1px solid #edf0e7; }
 .settings-permission-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 19px 0; border-bottom: 1px solid #edf0e7; }
 .settings-permission-row:first-child { padding-top: 0; }
 .settings-permission-row:last-child { border-bottom: 0; padding-bottom: 7px; }
 .settings-permission-copy { min-width: 0; }
 .settings-permission-copy label { font-size: 14px; color: #4c5e40; font-weight: 500; cursor: pointer; }
 .settings-permission-copy p { color: var(--muted); font-size: 13px; line-height: 1.9; margin: 7px 0 0; }
+.settings-linuxdo-initial-level { width: min(100%, 360px); min-width: 0; margin: 17px 0 0; padding: 0; border: 0; }
+.settings-linuxdo-initial-level label { font-size: 14px; color: #4c5e40; font-weight: 500; }
 .settings-switch { position: relative; display: block; flex: 0 0 46px; width: 46px; height: 28px; padding: 0; border: 0; border-radius: 999px; background: #cbd0c9; transition: background-color .2s ease; }
 .settings-switch[aria-checked="true"] { background: #568347; }
 .settings-switch-thumb { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #00000024; transform: translateX(0); transition: transform .2s ease; }

@@ -11,16 +11,18 @@ export function recordEarnedLevel(userIdSql: string, params: unknown[]): Stateme
 }
 
 export const quotaColumns = { bookmarks: 'bookmark_limit', comments: 'comment_limit', favorites: 'favorite_limit', tags: 'tag_limit' } as const
+export const bookmarkTagLimitSql = 'CASE WHEN tag_limit_unlimited = 0 THEN tag_limit ELSE NULL END'
 export const directPublishesSql = "SELECT COUNT(*) FROM operations WHERE action = 'create' AND actor_id = ?"
 
 export function levelLimitSql(kind: QuotaKey) {
-  return `(SELECT ${quotaColumns[kind]} FROM user_groups WHERE id = 'group-level-' ||
+  return `(SELECT ${kind === 'tags' ? bookmarkTagLimitSql : quotaColumns[kind]} FROM user_groups WHERE id = 'group-level-' ||
     COALESCE((SELECT level FROM user_levels WHERE user_id = ?),0))`
 }
 
-export function getLevelQuotas(db: Database) {
-  return db.all<GroupQuotas>(`SELECT bookmark_limit AS bookmarks,comment_limit AS comments,favorite_limit AS favorites,tag_limit AS tags
-    FROM user_groups WHERE id IN ('group-level-0','group-level-1','group-level-2','group-level-3') ORDER BY id`)
+export function getLevelGroupSettings(db: Database) {
+  return db.all<GroupQuotas & { permissions: string }>(`SELECT permissions,bookmark_limit AS bookmarks,comment_limit AS comments,
+    favorite_limit AS favorites,${bookmarkTagLimitSql} AS tags
+    FROM user_groups WHERE id IN ('group-level-0','group-level-1','group-level-2','group-level-3','group-level-4') ORDER BY id`)
 }
 
 export async function getLevelProgress(db: Database, id: string): Promise<(Omit<LevelProgress, 'level'> & { level: EarnedLevel }) | undefined> {

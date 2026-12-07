@@ -297,7 +297,8 @@ test('deletion preview includes hidden bookmarks and pending, rejected and appro
   await bookmark(owner, 'preview-shared', [source.id, 'explore'])
   for (const [index, status] of ['pending', 'rejected', 'approved'].entries()) {
     const result = await call('/api/submissions', 'POST', { title: status, url: `https://preview-${index}.example`, categoryIds: [source.id], tags: ['Folder test'] }, owner, 201)
-    if (status !== 'pending') await call(`/api/submissions/${result.submission.id}/${status === 'approved' ? 'approve' : 'reject'}`, 'POST', undefined, owner)
+    if (status !== 'pending') await call(`/api/submissions/${result.submission.id}/${status === 'approved' ? 'approve' : 'reject'}`,
+      'POST', status === 'rejected' ? { reason: 'Rejected fixture' } : undefined, owner)
   }
   await call('/api/submissions', 'POST', { title: 'Shared', url: 'https://preview-shared-submission.example', categoryIds: [source.id, 'explore'] }, owner, 201)
   const tag = await db.get<{ id: string }>("SELECT id FROM tags WHERE name = 'Folder test'")
@@ -324,7 +325,7 @@ test('deletion migrates exclusive memberships with local pins, removes shared me
   await call(`/api/bookmarks/${shared.id}`, 'PATCH', { pinned: true }, owner)
   const pending = (await call('/api/submissions', 'POST', { title: 'Pending', url: 'https://delete-pending.example', categoryIds: [source.id] }, owner, 201)).submission
   const reviewed = (await call('/api/submissions', 'POST', { title: 'Reviewed', url: 'https://delete-reviewed.example', categoryIds: [source.id, 'explore'] }, owner, 201)).submission
-  await call(`/api/submissions/${reviewed.id}/reject`, 'POST', undefined, owner)
+  await call(`/api/submissions/${reviewed.id}/reject`, 'POST', { reason: 'Rejected fixture' }, owner)
   const before = await state(owner)
   const beforeSubmissions = (await call('/api/submissions', 'GET', undefined, owner)).submissions
   await call(`/api/categories/${source.id}`, 'DELETE', { targetCategoryId: target.id }, owner)

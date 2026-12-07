@@ -113,7 +113,6 @@ body:has(.users-page .modal-backdrop) { overflow: hidden; }
 .users-quota-choice { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(100px, 43%, 186px); align-items: center; gap: 8px; }
 .users-quota-toggle { display: flex; align-items: center; gap: 7px; cursor: pointer; }
 .form-field.users-quota-input { display: grid; grid-template-columns: minmax(0, 1fr) 4em auto; align-items: center; gap: 5px; margin: 0; }
-.form-field.users-tag-quota-input { grid-template-columns: minmax(0, 1fr) 4em; }
 .users-quota-input input[type="number"], .users-quota-unlimited { height: 26px; padding: 2px 6px; font-size: 12px; line-height: 1.25; }
 .users-quota-input input:disabled { color: var(--muted); background: #f0f3eb; cursor: not-allowed; }
 .users-quota-unit { white-space: nowrap; color: var(--muted); }
@@ -122,6 +121,7 @@ body:has(.users-page .modal-backdrop) { overflow: hidden; }
 .users-quota-unlimited:disabled { cursor: not-allowed; }
 
 @media (max-width: 450px) {
+  .users-quota-choice { grid-template-columns: minmax(0, 1fr) clamp(86px, 38%, 186px); }
   .form-field.users-quota-input { grid-template-columns: minmax(0, 1fr) auto; }
   .users-quota-unit { display: none; }
 }

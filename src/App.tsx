@@ -14,6 +14,7 @@ import {
   Award,
   Bookmark as BookmarkIcon,
   Check,
+  ClipboardCheck,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -60,7 +61,10 @@ import LevelsPage from "./LevelsPage";
 import OperationsPage from "./OperationsPage";
 import BookmarkHistoryModal from "./BookmarkHistoryModal";
 import BookmarkDetailModal from "./BookmarkDetailModal";
+import InboxModal from "./InboxModal";
+import RejectSubmissionModal from "./RejectSubmissionModal";
 import BookmarkAuthors from "./BookmarkAuthors";
+import { bookmarkAuthor } from "./bookmark-authors";
 import FavoriteButton from "./FavoriteButton";
 import SiteIcon from "./SiteIcon";
 import { CategoryIcon } from "./folderIcons";
@@ -68,20 +72,22 @@ import { BatchTagsModal, ManageTagsModal } from "./TagModals";
 import useNavigation, { availableNavigation, pageSizes, type NavigationState } from "./useNavigation";
 import useFavorites from "./useFavorites";
 import type { Bookmark, Bootstrap, Category, Submission } from "./types";
-import { bookmarkEditPermissions, type PermissionKey } from "../shared/permissions";
-import { maxBookmarkTags } from "../shared/user-levels";
+import { bookmarkEditPermissions, unlimitedQuotaPermission, type PermissionKey } from "../shared/permissions";
+import { defaultBookmarkTagLimit } from "../shared/user-levels";
 import { compareBookmarkPopularity, type BookmarkVote } from "../shared/bookmark-ranking";
 import { linuxDoBookmarkParam, linuxDoResultParam } from "../shared/linuxdo-login";
 
 type ModalState =
   | null
   | { kind: "login"; returnToBookmarkId?: string; initialError?: string; finishingLinuxDo?: boolean }
-  | { kind: "share" }
+  | { kind: "share"; anonymous: boolean }
   | { kind: "category"; category?: Category }
   | { kind: "delete-category"; category: Category }
   | { kind: "category-order" }
   | { kind: "inbox" }
+  | { kind: "review-queue" }
   | { kind: "review"; submission: Submission }
+  | { kind: "reject-submission"; submission: Submission }
   | { kind: "tags" }
   | { kind: "batch-tags"; mode: "add" | "remove"; bookmarkIds: string[] }
   | { kind: "bookmark"; bookmark?: Bookmark }
@@ -134,12 +140,12 @@ export default function App() {
   );
   const [workingId, setWorkingId] = useState<string | null>(null);
   const [votingId, setVotingId] = useState<string | null>(null);
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
-  const [inboxLoading, setInboxLoading] = useState(false);
-  const [inboxError, setInboxError] = useState("");
-  const [inboxFilter, setInboxFilter] = useState<"pending" | "reviewed">(
-    "pending",
-  );
+  const [reviewQueue, setReviewQueue] = useState<{ scope: string; submissions: Submission[] } | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [reviewFilter, setReviewFilter] = useState<"pending" | "reviewed">("pending");
+  const [reviewSource, setReviewSource] = useState<"user" | "anonymous">("user");
+  const reviewRequest = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const collectionRef = useRef<HTMLElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -163,7 +169,8 @@ export default function App() {
   const canDeleteBookmarks = can("delete_bookmarks");
   const canAddBookmarkTags = can("add_bookmark_tags");
   const canRemoveBookmarkTags = can("remove_bookmark_tags");
-  const bookmarkTagLimit = data?.levelProgress?.quotasByLevel?.[data.levelProgress.level]?.tags ?? maxBookmarkTags;
+  const levelQuotas = data?.levelProgress?.quotasByLevel?.[data.levelProgress.level];
+  const bookmarkTagLimit = can(unlimitedQuotaPermission) ? null : levelQuotas ? levelQuotas.tags : defaultBookmarkTagLimit;
   const canBatchTags = canAddBookmarkTags || canRemoveBookmarkTags;
   const canPinCategoryBookmarks = can("pin_category_bookmarks") || !!data?.user?.canPinCategoryBookmarks;
   const canPinAllBookmarks = can("pin_all_bookmarks") || !!data?.user?.canPinAllBookmarks;
@@ -176,8 +183,15 @@ export default function App() {
   const canManageCategories = can("manage_categories");
   const canManageTags = can("manage_tags");
   const canViewOperations = can("view_operations");
-  const canReviewSubmissions = can("review_submissions");
+  const userId = data?.user?.id;
+  const canReviewUsers = can("review_user_submissions");
+  const canReviewAnonymous = can("review_anonymous_submissions");
+  const canReviewSubmissions = canReviewUsers || canReviewAnonymous;
+  const reviewScope = canReviewSubmissions ? `${userId}:${canReviewUsers}:${canReviewAnonymous}` : "";
+  const showUserSubmissions = canReviewUsers && (reviewSource === "user" || !canReviewAnonymous);
   const canViewContent = data?.canViewContent ?? false;
+  const canSubmitBookmarks = canViewContent && can("submit_bookmarks");
+  const canSubmitAnonymously = canViewContent && (data?.siteMode === "public" || canSubmitBookmarks);
   const hasLoadedData = data !== null;
   const registrationPromptShown = useRef(false);
 
@@ -299,17 +313,21 @@ export default function App() {
     setModal((current) => {
       if (!current || current.kind === "login") return current;
       if (!canViewContent) return null;
-      if (current.kind === "share") return current;
+      if (current.kind === "share") return (current.anonymous ? canSubmitAnonymously : canSubmitBookmarks) ? current : null;
       if (current.kind === "bookmark") return (current.bookmark ? canEditBookmarks : canAddBookmarks) ? current : null;
       if (current.kind === "bookmark-history") return canViewOperations ? current : null;
       if (current.kind === "category" || current.kind === "delete-category" || current.kind === "category-order") return can("manage_categories") ? current : null;
       if (current.kind === "tags") return canManageTags ? current : null;
       if (current.kind === "batch-tags") return (current.mode === "add" ? canAddBookmarkTags : canRemoveBookmarkTags) ? current : null;
       if (current.kind === "delete") return canDeleteBookmarks ? current : null;
-      if (current.kind === "review" || current.kind === "inbox") return canReviewSubmissions ? current : null;
+      if (current.kind === "inbox") return userId ? current : null;
+      if (current.kind === "review-queue") return canReviewSubmissions ? current : null;
+      if (current.kind === "review" || current.kind === "reject-submission") {
+        return (current.submission.createdBy === null ? canReviewAnonymous : canReviewUsers) ? current : null;
+      }
       return current;
     });
-  }, [canViewContent, canAddBookmarks, canEditBookmarks, canDeleteBookmarks, canViewOperations, canReviewSubmissions, canManageCategories, canManageTags, canAddBookmarkTags, canRemoveBookmarkTags]);
+  }, [userId, canViewContent, canAddBookmarks, canSubmitBookmarks, canSubmitAnonymously, canEditBookmarks, canDeleteBookmarks, canViewOperations, canReviewSubmissions, canReviewUsers, canReviewAnonymous, canManageCategories, canManageTags, canAddBookmarkTags, canRemoveBookmarkTags]);
   useEffect(() => {
     if (modal?.kind === "bookmark-detail" && !detailBookmark) setModal(null);
   }, [modal, detailBookmark]);
@@ -358,30 +376,34 @@ export default function App() {
     return () => window.removeEventListener("keydown", keyboard);
   }, [modal, mobileOpen]);
 
-  const loadInbox = useCallback(async () => {
-    setInboxLoading(true);
-    setInboxError("");
+  const loadReviewQueue = useCallback(async () => {
+    if (!reviewScope) return;
+    const request = ++reviewRequest.current;
+    setReviewLoading(true);
+    setReviewError("");
     try {
-      setSubmissions(
-        (await api<{ submissions: Submission[] }>("/submissions")).submissions,
-      );
+      const { submissions } = await api<{ submissions: Submission[] }>("/submissions");
+      if (request === reviewRequest.current) setReviewQueue({ scope: reviewScope, submissions });
     } catch (error) {
-      setInboxError(messageOf(error));
+      if (request === reviewRequest.current) setReviewError(messageOf(error));
     } finally {
-      setInboxLoading(false);
+      if (request === reviewRequest.current) setReviewLoading(false);
     }
-  }, []);
+  }, [reviewScope]);
   useEffect(() => {
-    if (canReviewSubmissions) void loadInbox();
-    else setSubmissions([]);
-  }, [canReviewSubmissions, loadInbox]);
+    if (reviewScope) void loadReviewQueue();
+    else setReviewQueue(null);
+    return () => { reviewRequest.current += 1; };
+  }, [reviewScope, loadReviewQueue]);
   const isPinnedHere = useCallback((bookmark: Bookmark) => category
     ? (bookmark.pinnedCategoryIds ?? (bookmark.pinned ? [bookmark.categoryId] : [])).includes(category.id)
     : bookmark.pinned, [category]);
   const favoriteCount = bookmarks.filter((bookmark) => favoriteIds.has(bookmark.id)).length;
-  const pendingCount = submissions.filter(
-    (item) => item.status === "pending",
-  ).length;
+  const submissions = reviewQueue?.scope === reviewScope ? reviewQueue.submissions : [];
+  const pendingCount = submissions.filter(item => item.status === "pending").length;
+  const sourceSubmissions = submissions.filter(item => (item.createdBy !== null) === showUserSubmissions);
+  const sourcePendingCount = sourceSubmissions.filter(item => item.status === "pending").length;
+  const visibleSubmissions = sourceSubmissions.filter(item => (item.status === "pending") === (reviewFilter === "pending"));
   const totalClicks = bookmarks.reduce(
     (total, bookmark) => total + bookmark.clicks,
     0,
@@ -399,7 +421,7 @@ export default function App() {
       if (!terms.length) return true;
       const categoryName = categories.filter((item) => (bookmark.categoryIds ?? [bookmark.categoryId]).includes(item.id)).map((item) => item.name).join(" ");
       const text =
-        `${bookmark.title} ${bookmark.description} ${bookmark.url} ${categoryName} ${bookmark.createdBy ? `@${bookmark.createdBy}` : ""} ${(bookmark.editedBy ?? []).map((name) => `@${name}`).join(" ")} ${bookmark.tags.map((tag) => tag.name).join(" ")}`.toLocaleLowerCase();
+        `${bookmark.title} ${bookmark.description} ${bookmark.url} ${categoryName} ${bookmarkAuthor(bookmark) ?? ""} ${(bookmark.editedBy ?? []).map((name) => `@${name}`).join(" ")} ${bookmark.tags.map((tag) => tag.name).join(" ")}`.toLocaleLowerCase();
       return terms.every((term) => text.includes(term));
     });
   }, [bookmarks, categories, filter, query, favoriteIds]);
@@ -644,32 +666,18 @@ export default function App() {
       setWorkingId(null);
     }
   }
-  async function rejectSubmission(submission: Submission) {
-    setWorkingId(submission.id);
-    try {
-      await api(
-        `/submissions/${submission.id}/reject`,
-        { method: "POST" },
-      );
-      setSubmissions((current) =>
-        current.map((item) =>
-          item.id === submission.id
-            ? { ...item, status: "rejected" }
-            : item,
-        ),
-      );
-      setToast({ message: "已拒绝这条分享" });
-    } catch (error) {
-      setToast({ message: messageOf(error), error: true });
-    } finally {
-      setWorkingId(null);
-    }
+  function recordReview(id: string, status: "approved" | "rejected", rejectionReason: string | null = null) {
+    setReviewQueue(current => current?.scope !== reviewScope ? current : {
+      ...current,
+      submissions: current.submissions.map(item => item.id === id ? { ...item, status, rejectionReason } : item),
+    });
+    setModal({ kind: "review-queue" });
   }
   function clearSession() {
       ++bootstrapRequest.current;
       resetFavorites(null);
       setData((current) => current ? {
-        ...current, user: null, favoriteBookmarkIds: [],
+        ...current, user: null, unreadInboxCount: undefined, favoriteBookmarkIds: [],
         ...(current.siteMode === "private" ? {
           canViewContent: false, bookmarks: [], categories: [], tags: [],
           stats: { totalBookmarks: 0, totalClicks: 0, totalCategories: 0 },
@@ -843,18 +851,28 @@ export default function App() {
                 </div>
               ))}
             </nav>
-            {canReviewSubmissions && (
+            {data?.user && (
               <button
                 className="nav-item inbox-nav"
+                onClick={() => setModal({ kind: "inbox" })}
+              >
+                <span className="nav-icon"><Inbox size={18} /></span>
+                <span>收件箱</span>
+                {!!data.unreadInboxCount && <span className="inbox-count">{data.unreadInboxCount}</span>}
+              </button>
+            )}
+            {canReviewSubmissions && (
+              <button
+                className="nav-item settings-nav"
                 onClick={() => {
-                  setModal({ kind: "inbox" });
-                  void loadInbox();
+                  setModal({ kind: "review-queue" });
+                  void loadReviewQueue();
                 }}
               >
                 <span className="nav-icon">
-                  <Inbox size={18} />
+                  <ClipboardCheck size={18} />
                 </span>
-                <span>分享收件箱</span>
+                <span>审核书签</span>
                 {pendingCount > 0 && (
                   <span className="inbox-count">{pendingCount}</span>
                 )}
@@ -912,15 +930,15 @@ export default function App() {
               </button>
             )}
           </div>}
-          {canViewContent && <div className="sidebar-bottom">
+          {canSubmitAnonymously && <div className="sidebar-bottom">
             <div className="sidebar-share">
               <h3>
                 <Sparkles size={21} aria-hidden="true" />
                 匿名分享
               </h3>
-              <button onClick={() => setModal({ kind: "share" })}>
+              <button onClick={() => setModal({ kind: "share", anonymous: true })}>
                 <Plus size={15} />
-                分享一个书签
+                匿名提交
               </button>
             </div>
           </div>}
@@ -1023,12 +1041,13 @@ export default function App() {
             </main>
           ) : canViewOperations && view === "operations" ? (
             <main className="main-content">
-              <OperationsPage onChanged={async () => { await Promise.all([refreshData(), loadInbox()]); }} onNotify={(message, error) => setToast({ message, error })} />
+              <OperationsPage onChanged={async () => { await Promise.all([refreshData(), loadReviewQueue()]); }} onNotify={(message, error) => setToast({ message, error })} />
             </main>
           ) : data?.user && view === "levels" ? (
             <main className="main-content">
               <LevelsPage progress={data.levelProgress ?? { level: 0, approvedSites: 0, commentLikes: 0, favoriteCount }}
-                canPublish={canAddBookmarks} onShare={() => setModal({ kind: "share" })} onRefresh={refreshLevels} />
+                canPublish={canAddBookmarks} canSubmit={canSubmitBookmarks}
+                onShare={() => setModal({ kind: "share", anonymous: false })} onRefresh={refreshLevels} />
             </main>
           ) : data?.user && view === "personalization" ? (
             <main className="main-content">
@@ -1311,24 +1330,20 @@ export default function App() {
                   <h3>
                     {hasFilters ? "还没有找到相关收藏" : "新的收藏，从这里开始"}
                   </h3>
-                  <p>
-                    {hasFilters
-                      ? "试试移除一个标签、切换为任一匹配，或重置筛选。"
-                      : "分享一个喜欢的网站，让这个角落慢慢丰富起来。"}
-                  </p>
                   {hasFilters ? (
-                    <button className="secondary-button" onClick={resetFilters}>
-                      重置筛选
-                    </button>
-                  ) : (
+                    <>
+                      <p>试试移除一个标签、切换为任一匹配，或重置筛选。</p>
+                      <button className="secondary-button" onClick={resetFilters}>重置筛选</button>
+                    </>
+                  ) : (canAddBookmarks || canSubmitBookmarks || canSubmitAnonymously) && (
                     <button
                       className="secondary-button"
                       onClick={() =>
-                        setModal({ kind: canAddBookmarks ? "bookmark" : "share" })
+                        setModal(canAddBookmarks ? { kind: "bookmark" } : { kind: "share", anonymous: !canSubmitBookmarks })
                       }
                     >
                       <Plus size={15} />
-                      {canAddBookmarks ? "添加第一个书签" : "分享一个网站"}
+                      {canAddBookmarks ? "添加第一个书签" : canSubmitBookmarks ? "提交书签" : "匿名提交书签"}
                     </button>
                   )}
                 </div>
@@ -1611,6 +1626,7 @@ export default function App() {
       {(modal?.kind === "bookmark" || modal?.kind === "share") && (
         <BookmarkModal
           kind={modal.kind}
+          anonymousShare={modal.kind === "share" && modal.anonymous}
           bookmark={modal.kind === "bookmark" ? modal.bookmark : undefined}
           categories={categories}
           tags={tags}
@@ -1627,7 +1643,7 @@ export default function App() {
             setToast({
               message:
                 modal.kind === "share"
-                  ? "分享已送达，谢谢你的好发现！"
+                  ? "书签已提交，等待审核"
                   : modal.bookmark
                     ? "书签已更新"
                     : "新的发现，已加入收藏",
@@ -1639,7 +1655,17 @@ export default function App() {
       {modal?.kind === "bookmark-history" && canViewOperations && (
         <BookmarkHistoryModal bookmark={modal.bookmark} onClose={() => setModal(null)} />
       )}
-      {modal?.kind === "review" && canReviewSubmissions && (
+      {modal?.kind === "inbox" && userId && <InboxModal key={userId} onClose={() => setModal(null)} onRead={refreshData} />}
+      {modal?.kind === "reject-submission" && (modal.submission.createdBy === null ? canReviewAnonymous : canReviewUsers) && (
+        <RejectSubmissionModal key={modal.submission.id} submission={modal.submission}
+          onClose={() => setModal({ kind: "review-queue" })}
+          onRejected={(reason) => {
+            recordReview(modal.submission.id, "rejected", reason || null);
+            setToast({ message: "已拒绝这条投稿" });
+            if (modal.submission.createdBy === data?.user?.username) void refreshData().catch(() => {});
+          }} />
+      )}
+      {modal?.kind === "review" && (modal.submission.createdBy === null ? canReviewAnonymous : canReviewUsers) && (
         <BookmarkModal
           key={modal.submission.id}
           kind="review"
@@ -1647,13 +1673,10 @@ export default function App() {
           categories={categories}
           tags={tags}
           canManageIcons={can("edit_bookmark_icon")}
-          onClose={() => setModal({ kind: "inbox" })}
+          onClose={() => setModal({ kind: "review-queue" })}
           onSaved={(bookmark) => {
             if (bookmark) updateBookmark(bookmark);
-            setSubmissions((current) => current.map((item) =>
-              item.id === modal.submission.id ? { ...item, status: "approved" } : item,
-            ));
-            setModal({ kind: "inbox" });
+            recordReview(modal.submission.id, "approved");
             setToast({ message: "已通过分享，书签已按编辑内容保存" });
             void refreshData().catch((error) =>
               setToast({ message: `书签已保存，刷新内容失败：${messageOf(error)}`, error: true }),
@@ -1708,7 +1731,7 @@ export default function App() {
             navigate((current) => ({ ...current, view: "bookmarks", filter: current.filter === removedId ? "all" : current.filter }), "replace");
             setData((current) => current ? { ...current, categories: current.categories.filter((item) => item.id !== removedId) } : current);
             try {
-              await Promise.all([refreshData(), loadInbox()]);
+              await Promise.all([refreshData(), loadReviewQueue()]);
               setToast({ message: "文件夹已删除，书签与网站推荐已保留" });
             } catch (error) {
               setToast({ message: `文件夹已删除，刷新内容失败：${messageOf(error)}`, error: true });
@@ -1778,55 +1801,56 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {modal?.kind === "inbox" && (
+      {modal?.kind === "review-queue" && canReviewSubmissions && (
         <Modal
-          title="分享收件箱"
-          subtitle="来自访客的好发现，由你决定哪些值得留下。"
+          title="审核书签"
           wide
-          onClose={() => !workingId && setModal(null)}
+          onClose={() => setModal(null)}
         >
           <div className="modal-body inbox-body">
+            <div className="sort-tabs review-source-tabs" role="group" aria-label="投稿来源">
+              {canReviewUsers && <button type="button" className={showUserSubmissions ? "active" : ""}
+                aria-pressed={showUserSubmissions} onClick={() => setReviewSource("user")}>用户提交</button>}
+              {canReviewAnonymous && <button type="button" className={!showUserSubmissions ? "active" : ""}
+                aria-pressed={!showUserSubmissions} onClick={() => setReviewSource("anonymous")}>匿名提交</button>}
+            </div>
             <div className="inbox-toolbar">
-              <div className="sort-tabs">
+              <div className="sort-tabs" role="group" aria-label="审核状态">
                 <button
-                  className={inboxFilter === "pending" ? "active" : ""}
-                  onClick={() => setInboxFilter("pending")}
+                  className={reviewFilter === "pending" ? "active" : ""}
+                  aria-pressed={reviewFilter === "pending"}
+                  onClick={() => setReviewFilter("pending")}
                 >
-                  待审核 {pendingCount}
+                  待审核 {sourcePendingCount}
                 </button>
                 <button
-                  className={inboxFilter === "reviewed" ? "active" : ""}
-                  onClick={() => setInboxFilter("reviewed")}
+                  className={reviewFilter === "reviewed" ? "active" : ""}
+                  aria-pressed={reviewFilter === "reviewed"}
+                  onClick={() => setReviewFilter("reviewed")}
                 >
                   已处理
                 </button>
               </div>
               <button
                 className="text-button"
-                onClick={() => void loadInbox()}
-                disabled={inboxLoading}
+                onClick={() => void loadReviewQueue()}
+                disabled={reviewLoading}
               >
                 刷新
               </button>
             </div>
-            {inboxLoading ? (
+            {reviewLoading ? (
               <div className="inbox-empty">
                 <LoaderCircle className="spin" size={25} />
-                <p>正在收取新的分享…</p>
+                <p>正在加载投稿…</p>
               </div>
-            ) : inboxError ? (
+            ) : reviewError ? (
               <p className="form-error" role="alert">
-                {inboxError}
+                {reviewError}
               </p>
             ) : (
               <div className="submission-list">
-                {submissions
-                  .filter((item) =>
-                    inboxFilter === "pending"
-                      ? item.status === "pending"
-                      : item.status !== "pending",
-                  )
-                  .map((item) => (
+                {visibleSubmissions.map((item) => (
                     <article className="submission-item" key={item.id}>
                       <div className="submission-heading">
                         <a
@@ -1841,10 +1865,13 @@ export default function App() {
                           {new Date(item.createdAt).toLocaleDateString("zh-CN")}
                         </span>
                       </div>
-                      <p className="submission-domain">{domain(item.url)}</p>
+                      <p className="submission-domain">
+                        {domain(item.url)} · {item.createdBy ? `@${item.createdBy}` : "匿名访客"}
+                      </p>
                       <p className="submission-description">
                         {item.description || "分享者没有留下介绍。"}
                       </p>
+                      {item.rejectionReason && <p className="submission-reason">拒绝理由：{item.rejectionReason}</p>}
                       {item.tags.length > 0 && (
                         <div className="bookmark-tags">
                           {item.tags.map((tag) => (
@@ -1862,19 +1889,13 @@ export default function App() {
                           <div className="submission-actions">
                             <button
                               className="secondary-button"
-                              disabled={!!workingId}
-                              onClick={() => void rejectSubmission(item)}
+                              onClick={() => setModal({ kind: "reject-submission", submission: item })}
                             >
-                              {workingId === item.id ? (
-                                <LoaderCircle className="spin" size={14} />
-                              ) : (
-                                <X size={14} />
-                              )}
+                              <X size={14} />
                               拒绝
                             </button>
                             <button
                               className="primary-button"
-                              disabled={!!workingId}
                               onClick={() => setModal({ kind: "review", submission: item })}
                             >
                               <Pencil size={14} />
@@ -1891,19 +1912,14 @@ export default function App() {
                       </div>
                     </article>
                   ))}
-                {!submissions.some((item) =>
-                  inboxFilter === "pending"
-                    ? item.status === "pending"
-                    : item.status !== "pending",
-                ) && (
+                {visibleSubmissions.length === 0 && (
                   <div className="inbox-empty">
-                    <Inbox size={35} />
+                    <ClipboardCheck size={35} />
                     <h3>
-                      {inboxFilter === "pending"
-                        ? "暂时没有待审核的分享"
-                        : "还没有处理过的分享"}
+                      {reviewFilter === "pending"
+                        ? "暂无待审核的投稿"
+                        : "暂无已处理的投稿"}
                     </h3>
-                    <p>每个有心的推荐，都值得被认真看见。</p>
                   </div>
                 )}
               </div>

@@ -21,16 +21,34 @@
 .levels-milestone progress::-webkit-progress-value { background: #608357; border-radius: 9px; }
 .levels-milestone progress::-moz-progress-bar { background: #608357; border-radius: 9px; }
 .levels-note { margin: 13px 0 0; color: var(--muted); font-size: 12px; }
-.levels-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
-.levels-table :is(th, td) { padding: 10px 8px; border-bottom: 1px solid var(--border); }
-.levels-table thead { color: var(--muted); }
-.levels-table tbody tr.current { background: #f0f6eb; }
-.levels-table .settings-badge { vertical-align: middle; }
+.levels-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.levels-permission-label { width: 34%; }
+.levels-table :is(th, td) { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: center; overflow-wrap: anywhere; }
+.levels-table th:first-child { text-align: left; }
+.levels-table thead th { position: sticky; top: 0; z-index: 1; background: #f6f7f0; font-weight: 600; }
+.levels-table tbody th { color: var(--text-secondary); font-weight: 500; }
+.levels-table tbody th small { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+.levels-table td.current { background: var(--green-soft); }
+.levels-table thead th.current { background: var(--green); color: #fff; }
+.levels-table .settings-badge { display: block; width: fit-content; margin: 3px auto 0; padding-inline: 4px; white-space: nowrap; }
+.levels-table thead th.current .settings-badge { background: #ffffff24; color: inherit; }
+.levels-table .levels-permission-section > * { background: #f6f7f0; color: var(--text-secondary); padding-block: 8px; font-size: 12px; font-weight: 600; }
+.levels-table .levels-permission-section td.current { background: color-mix(in srgb, var(--green) 20%, var(--green-soft)); }
+.levels-permission-allowed { color: #42633b; }
+.levels-permission-muted { color: var(--muted); }
+@media (min-width: 701px) { .levels-table thead th { top: var(--topbar-height); } }
 @media (max-width: 880px) { .levels-steps { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 480px) {
   .levels-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .levels-overview > div { padding: 9px; }
   .levels-overview dd { font-size: 19px; }
   .levels-overview dt svg { display: none; }
-  .levels-table :is(th, td) { padding-inline: 5px; }
+  .levels-table { font-size: 12px; }
+  .levels-permission-label { width: 27%; }
+  .levels-table :is(th, td) { padding: 8px 4px; }
+  .levels-table td { padding-inline: 1px; }
+}
+@media (max-width: 380px) {
+  .levels-permissions-card .levels-table { width: calc(100% + 20px); margin-inline: -10px; }
+  .levels-table td { font-size: 11px; }
 }

@@ -163,18 +163,30 @@ test('bookmark details display the snapshot and let visitors sign in to join the
   await expect(page.getByRole('link', { name: '查看 GitHub 的详情' })).toBeFocused();
 });
 
-test('the level page shows quotas and refreshes progress from the sidebar', async ({ page, context, baseURL }) => {
+test('the level page displays the configured permission matrix and refreshes progress', async ({ page, context, baseURL }) => {
   await context.addCookies(fixtureCookies(baseURL));
   let progress = { level: 0, approvedSites: 2, commentLikes: 1, favoriteCount: 9 };
   await page.route('**/api/bootstrap', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), levelProgress: progress } });
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, levelProgress: { ...data.levelProgress, ...progress } } });
   });
   await page.goto('/');
   const entry = page.getByRole('button', { name: '等级与权限', exact: true });
   await entry.click();
   await expect(page.getByRole('heading', { name: '等级与权限', exact: true })).toBeVisible();
-  await expect(page.getByRole('row', { name: /4 级/ })).toHaveCount(0);
+  const matrix = page.getByRole('table', { name: '各等级权限' });
+  await expect(matrix.getByRole('columnheader')).toHaveCount(6);
+  const firstLevel = matrix.getByRole('columnheader', { name: /^0 级/ });
+  const nextLevel = matrix.getByRole('columnheader', { name: /^1 级/ });
+  await expect(firstLevel).toHaveAttribute('aria-current', 'true');
+  await expect(matrix.getByRole('columnheader', { name: '3 级', exact: true })).toBeVisible();
+  await expect(matrix.getByRole('columnheader', { name: '4 级', exact: true })).toBeVisible();
+  const favorites = matrix.getByRole('row', { name: /^收藏书签/ }).getByRole('cell');
+  await expect(favorites).toHaveText(['10 个', '100 个', '1,000 个', '10,000 个', '不限']);
+  await expect(favorites.first()).toHaveClass('current');
+  await expect(matrix.getByRole('row', { name: /^编辑书签名称/ })).toHaveCount(0);
+  await expect(matrix.getByRole('row', { name: '编辑已有书签', exact: true })).toHaveCount(0);
   await expect(page.getByRole('progressbar', { name: '升到 1 级：书签通过审核' })).toHaveAttribute('value', '2');
   await expect(page.getByRole('progressbar', { name: '升到 3 级：书签通过审核' })).toHaveAttribute('max', '10');
   await expect(page.getByText('累计通过审核 2 条书签', { exact: false })).toBeVisible();
@@ -184,17 +196,25 @@ test('the level page shows quotas and refreshes progress from the sidebar', asyn
   await expect(page.getByRole('progressbar', { name: '升到 2 级：评论收到的赞' })).toHaveAttribute('value', '1');
   await expect(page.locator('.levels-overview')).toContainText('9 / 100 个');
   await expect(entry).toContainText('1 级');
+  await expect(nextLevel).toHaveAttribute('aria-current', 'true');
+  await expect(firstLevel).not.toHaveAttribute('aria-current', 'true');
+  await expect(favorites.nth(1)).toHaveClass('current');
+  await expect(favorites.first()).not.toHaveClass('current');
   await page.setViewportSize({ width: 320, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   await page.getByRole('button', { name: '提交书签', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
 });
 
-test('the administrator sees level four and assigns permissions after creating an empty group', async ({ page, context, baseURL }) => {
+test('the administrator sees the highlighted level four column and assigns permissions to an empty group', async ({ page, context, baseURL }) => {
   await context.addCookies(fixtureCookies(baseURL));
   await page.goto('/?view=levels');
   await expect(page.locator('.levels-overview')).toContainText('4 级');
-  await expect(page.getByRole('row', { name: /4 级.*不限.*不限/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: '等级与权限', exact: true })).toContainText('4 级');
+  const matrix = page.getByRole('table', { name: '各等级权限' });
+  await expect(matrix.getByRole('columnheader', { name: /^4 级/ })).toHaveAttribute('aria-current', 'true');
+  await expect(matrix.getByRole('row', { name: /^发表评论/ }).getByRole('cell').last()).toHaveText('不限');
+  await expect(matrix.getByRole('row', { name: /^需审核添加书签/ }).getByRole('cell').last()).toHaveText('开启');
   await expect(page.getByRole('heading', { name: '升级进度', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '用户管理', exact: true }).click();
   await page.getByRole('button', { name: '用户组与权限', exact: true }).click();
@@ -240,7 +260,7 @@ test('user management lists automatic level groups and edits their permissions i
   const { user } = await created.json();
   const levelGroupPath = '/api/user-groups/group-level-1';
   const { groups } = await (await page.request.get('/api/user-groups')).json();
-  const { permissions } = groups.find((group: { id: string }) => group.id === 'group-level-1');
+  const { permissions, quotas } = groups.find((group: { id: string }) => group.id === 'group-level-1');
   try {
     await page.goto('/?view=users');
     await page.getByRole('button', { name: '用户组与权限' }).click();
@@ -250,11 +270,22 @@ test('user management lists automatic level groups and edits their permissions i
     await page.getByRole('button', { name: '编辑 1 级', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '编辑 1 级' });
     await dialog.getByRole('checkbox', { name: '置顶文件夹书签', exact: true }).check();
+    await dialog.getByRole('checkbox', { name: '无需审核添加书签', exact: true }).check();
+    const unlimited = dialog.getByRole('button', { name: '累计直接发布书签不限', exact: true });
+    if (await unlimited.getAttribute('aria-pressed') === 'true') await unlimited.click();
+    await dialog.getByRole('spinbutton', { name: '累计直接发布书签', exact: true }).fill('27');
     const saving = page.waitForResponse(response => new URL(response.url()).pathname === levelGroupPath && response.request().method() === 'PATCH');
     await dialog.getByRole('button', { name: '保存用户组' }).click();
     expect((await (await saving).json()).group.permissions).toContain('pin_category_bookmarks');
     await expect(dialog).toHaveCount(0);
 
+    await page.getByRole('button', { name: '等级与权限', exact: true }).click();
+    const matrix = page.getByRole('table', { name: '各等级权限' });
+    await expect(matrix.getByRole('row', { name: /^置顶文件夹书签/ }).getByRole('cell'))
+      .toHaveText(['关闭', '开启', '关闭', '关闭', '关闭']);
+    await expect(matrix.getByRole('row', { name: /^无需审核添加书签/ }).getByRole('cell').nth(1)).toHaveText('27 个');
+    await page.getByRole('button', { name: '用户管理', exact: true }).click();
+    await page.getByRole('button', { name: '用户组与权限', exact: true }).click();
     await page.getByRole('button', { name: '查看 0 级 的成员', exact: true }).click();
     await expect(page.getByRole('combobox', { name: '筛选用户组' })).toHaveText('0 级');
     await page.getByRole('button', { name: `管理 ${username}`, exact: true }).click();
@@ -263,7 +294,7 @@ test('user management lists automatic level groups and edits their permissions i
     await expect(account.getByText('等级组「0 级」随升级自动调整。')).toBeVisible();
     await expect(account.getByRole('checkbox', { name: /0 级/ })).toHaveCount(0);
   } finally {
-    expect((await page.request.patch(levelGroupPath, { data: { permissions } })).ok()).toBe(true);
+    expect((await page.request.patch(levelGroupPath, { data: { permissions, quotas } })).ok()).toBe(true);
     expect((await page.request.delete(`/api/users/${user.id}`)).ok()).toBe(true);
   }
 });
@@ -272,11 +303,11 @@ test('recommendation, approval, folder creation and bookmark management work end
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/');
-  await page.getByRole('button', { name: '分享一个书签', exact: true }).click();
+  await page.getByRole('button', { name: '匿名提交', exact: true }).click();
   await page.getByLabel('网站名称').fill('E2E 推荐网站');
   await page.getByLabel('网站链接').fill('https://example.org/bookmark-s-recommendation');
   await page.getByLabel('一句话介绍', { exact: false }).fill('来自游客的有用发现');
-  await page.getByRole('button', { name: '提交分享', exact: true }).click();
+  await page.getByRole('dialog', { name: '匿名提交书签', exact: true }).getByRole('button', { name: '匿名提交', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.locator('.bookmark-card')).toHaveCount(21);
 
@@ -298,13 +329,14 @@ test('recommendation, approval, folder creation and bookmark management work end
   await expect(login.getByRole('alert')).toHaveCount(0);
   await password.press('Enter');
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await page.getByRole('button', { name: /分享收件箱/ }).click();
+  await page.getByRole('button', { name: /审核书签/ }).click();
+  await page.getByRole('dialog', { name: '审核书签', exact: true }).getByRole('button', { name: '匿名提交', exact: true }).click();
   await expect(page.getByRole('link', { name: 'E2E 推荐网站' })).toBeVisible();
   await page.getByRole('button', { name: '通过并编辑', exact: true }).click();
   const review = page.getByRole('dialog', { name: '编辑分享书签', exact: true });
   await expect(review.getByLabel('网站名称', { exact: true })).toHaveValue('E2E 推荐网站');
   await review.getByRole('button', { name: '通过并保存', exact: true }).click();
-  await expect(page.getByText('暂时没有待审核的分享')).toBeVisible();
+  await expect(page.getByText('暂无待审核的投稿')).toBeVisible();
   await page.getByRole('button', { name: '关闭弹窗' }).click();
 
   await page.getByRole('textbox', { name: '搜索书签' }).fill('E2E 推荐网站');
@@ -360,8 +392,8 @@ test('mobile drawer and share dialog remain accessible without page overflow', a
   await expect(page.locator('.bookmark-card').first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.getByRole('button', { name: '展开导航' }).click();
-  await page.getByRole('button', { name: '分享一个书签', exact: true }).click();
-  await expect(page.getByRole('dialog', { name: '分享一个好网站' })).toBeVisible();
+  await page.getByRole('button', { name: '匿名提交', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '匿名提交书签' })).toBeVisible();
   await expect(page.getByLabel('网站名称')).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(page.locator('.modal-dialog')).toHaveCount(0);
@@ -480,7 +512,7 @@ test('a verified Linux DO signup opens the locked registration form even if dire
   await expect(page.getByRole('dialog', { name: 'GitHub', exact: true })).toBeVisible();
 });
 
-test('site settings manage Linux DO sign-in and signup independently', async ({ page }) => {
+test('site settings persist Linux DO sign-in, signup and initial level policy independently', async ({ page }) => {
   const session = await page.request.post('/api/auth/login', { data: { username: 'admin', password: 'bookmark-s-e2e-password' } });
   expect(session.ok()).toBe(true);
   const endpoint = '/api/settings/auth';
@@ -489,13 +521,29 @@ test('site settings manage Linux DO sign-in and signup independently', async ({ 
   const open = section.getByRole('button', { name: '登录与注册' });
   const signIn = section.getByRole('switch', { name: 'Linux DO 登录' });
   const signup = section.getByRole('switch', { name: 'Linux DO 注册' });
+  const initialLevel = section.getByRole('combobox', { name: 'Linux DO 注册初始等级' });
   try {
-    expect((await page.request.patch(endpoint, { data: { loginEnabled: true, signupEnabled: true } })).ok()).toBe(true);
+    expect((await page.request.patch(endpoint, { data: { loginEnabled: true, signupEnabled: true, initialLevelMode: 'zero' } })).ok()).toBe(true);
     await page.goto('/?view=settings');
-    await open.click();
+    await expect(open).toHaveAttribute('aria-expanded', 'true');
     await expect(signup).toHaveAccessibleDescription(/Linux DO 论坛中 @ 后面的名字/);
     await expect(signIn).toBeChecked();
     await expect(signup).toBeChecked();
+    await expect(initialLevel).toHaveText('全部从 0 级开始');
+    for (const [label, mode] of [
+      ['按 Linux DO 等级（最高 3 级）', 'match'],
+      ['Linux DO 等级减 1（最低 0 级）', 'minus-one'],
+    ]) {
+      await initialLevel.click();
+      const saved = page.waitForResponse(response => response.url().endsWith(endpoint) && response.request().method() === 'PATCH');
+      await section.getByRole('option', { name: label, exact: true }).click();
+      expect((await (await saved).json()).initialLevelMode).toBe(mode);
+      await expect(initialLevel).toHaveText(label);
+      await expect(signIn).toBeChecked();
+      await expect(signup).toBeChecked();
+    }
+    await page.setViewportSize({ width: 320, height: 900 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await signup.click();
     await expect(signup).not.toBeChecked();
     await expect(signIn).toBeEnabled();
@@ -503,12 +551,13 @@ test('site settings manage Linux DO sign-in and signup independently', async ({ 
     await signIn.click();
     await expect(signIn).not.toBeChecked();
     await page.reload();
-    await open.click();
+    await expect(open).toHaveAttribute('aria-expanded', 'true');
     await expect(signIn).not.toBeChecked();
     await expect(signup).not.toBeChecked();
+    await expect(initialLevel).toHaveText('Linux DO 等级减 1（最低 0 级）');
   } finally {
-    const { loginEnabled, signupEnabled } = original;
-    expect((await page.request.patch(endpoint, { data: { loginEnabled, signupEnabled } })).ok()).toBe(true);
+    const { loginEnabled, signupEnabled, initialLevelMode } = original;
+    expect((await page.request.patch(endpoint, { data: { loginEnabled, signupEnabled, initialLevelMode } })).ok()).toBe(true);
   }
 });
 
@@ -517,13 +566,13 @@ test('the direct registration switch controls the guest tab and the registration
   expect(session.ok()).toBe(true);
   const endpoint = '/api/settings';
   const { siteMode, registrationDisabled } = await (await page.request.get(endpoint)).json();
-  const access = page.getByRole('region', { name: '访问模式' });
-  const registration = access.getByRole('switch', { name: '开放直接注册' });
-  const openAccess = access.getByRole('button', { name: '访问模式', exact: true });
+  const section = page.getByRole('region', { name: '登录与注册' });
+  const registration = section.getByRole('switch', { name: '开放直接注册', exact: true });
+  const linuxDoBefore = await (await page.request.get('/api/settings/auth')).json();
   try {
     expect((await page.request.patch(endpoint, { data: { siteMode: 'public', registrationDisabled: true } })).ok()).toBe(true);
     await page.goto('/?view=settings');
-    await openAccess.click();
+    await expect(registration).toBeVisible();
     await expect(registration).not.toBeChecked();
     const guest = await browser.newPage();
     const username = `direct-reg-${Date.now()}`;
@@ -552,12 +601,21 @@ test('the direct registration switch controls the guest tab and the registration
       accountId = (await created.json()).user.id;
       await expect(guest.getByRole('button', { name: '退出', exact: true })).toBeVisible();
 
+      expect((await page.request.patch(endpoint, { data: { siteMode: 'private' } })).ok()).toBe(true);
+      await page.reload();
+      await expect(registration).toBeVisible();
+      await expect(registration).toBeDisabled();
+      await expect(registration).not.toBeChecked();
+      expect((await page.request.patch(endpoint, { data: { siteMode: 'public' } })).ok()).toBe(true);
+      await page.reload();
+      await expect(registration).toBeChecked();
+
       await registration.click();
       await expect(page.getByRole('status')).toContainText('已关闭直接注册');
       await page.reload();
-      await openAccess.click();
       await expect(registration).not.toBeChecked();
       expect(await (await page.request.get(endpoint)).json()).toMatchObject({ siteMode: 'public', registrationDisabled: true });
+      expect(await (await page.request.get('/api/settings/auth')).json()).toEqual(linuxDoBefore);
     } finally {
       await guest.close();
       if (accountId) expect((await page.request.delete(`/api/users/${accountId}`)).ok()).toBe(true);
