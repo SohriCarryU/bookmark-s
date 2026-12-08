@@ -142,6 +142,7 @@ export type Bootstrap = {
   cacheSiteIcons: boolean;
   canViewContent: boolean;
   bookmarkSnapshotsEnabled?: boolean;
+  bookmarkPreviewsEnabled?: boolean;
   stats: {
     totalBookmarks: number;
     totalClicks: number;

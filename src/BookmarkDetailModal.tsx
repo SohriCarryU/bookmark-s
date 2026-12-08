@@ -19,40 +19,47 @@ function appendCommentPage(current: CommentList, next: CommentPage): CommentList
   return { ...next, comments, pageCount: current.pageCount + 1 };
 }
 
-function Snapshot({ bookmark, hostname, user, snapshotsEnabled, cacheSiteIcons, publicSite }: {
+function Snapshot({ bookmark, hostname, user, snapshotsEnabled, previewsEnabled, cacheSiteIcons, publicSite }: {
   bookmark: Bookmark;
   hostname: string;
   user: User | null;
   snapshotsEnabled: boolean;
+  previewsEnabled: boolean;
   cacheSiteIcons: boolean;
   publicSite: boolean;
 }) {
-  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [source, setSource] = useState<"snapshot" | "preview" | null>(snapshotsEnabled ? "snapshot" : previewsEnabled ? "preview" : null);
+  const [ready, setReady] = useState(false);
   return (
     <div className="bookmark-detail-snapshot">
-      {(!snapshotsEnabled || status !== "ready") && (
+      {!ready && (
         <div className="bookmark-detail-placeholder">
           <SiteIcon bookmark={bookmark} viewerId={user?.id} allowFallback={publicSite} cacheSiteIcons={cacheSiteIcons} large />
           <span>{hostname}</span>
-          {snapshotsEnabled && status === "loading"
-            ? <span role="status"><LoaderCircle size={14} className="spin" />正在加载网页快照</span>
+          {source
+            ? <span role="status"><LoaderCircle size={14} className="spin" />{source === "snapshot" ? "正在加载网页快照" : "正在加载分享封面"}</span>
             : <span>暂无网页快照</span>}
         </div>
       )}
-      {snapshotsEnabled && status !== "unavailable" && (
-        <img className={status === "ready" ? "is-ready" : ""} alt={`${bookmark.title} 的网页快照`}
-          src={`/api/bookmarks/${encodeURIComponent(bookmark.id)}/snapshot`}
-          onLoad={() => setStatus("ready")} onError={() => setStatus("unavailable")} />
+      {source && (
+        <img key={source} className={ready ? "is-ready" : ""} alt={`${bookmark.title} 的${source === "snapshot" ? "网页快照" : "分享封面"}`}
+          src={`/api/bookmarks/${encodeURIComponent(bookmark.id)}/${source}`}
+          onLoad={() => setReady(true)} onError={() => {
+            setReady(false);
+            setSource(source === "snapshot" && previewsEnabled ? "preview" : null);
+          }} />
       )}
+      {ready && source === "preview" && <span className="bookmark-detail-preview-label">网页分享封面</span>}
     </div>
   );
 }
 
-export default function BookmarkDetailModal({ bookmark, hostname, user, snapshotsEnabled, cacheSiteIcons, publicSite, onVisit, onLogin, onClose }: {
+export default function BookmarkDetailModal({ bookmark, hostname, user, snapshotsEnabled, previewsEnabled, cacheSiteIcons, publicSite, onVisit, onLogin, onClose }: {
   bookmark: Bookmark;
   hostname: string;
   user: User | null;
   snapshotsEnabled: boolean;
+  previewsEnabled: boolean;
   cacheSiteIcons: boolean;
   publicSite: boolean;
   onVisit: (event: MouseEvent<HTMLAnchorElement>) => void;
@@ -138,8 +145,8 @@ export default function BookmarkDetailModal({ bookmark, hostname, user, snapshot
   return (
     <Modal title={bookmark.title} subtitle={hostname} wide onClose={onClose}>
       <div className="bookmark-detail">
-        <Snapshot key={`${bookmark.url}:${snapshotsEnabled}`} bookmark={bookmark} hostname={hostname} user={user}
-          snapshotsEnabled={snapshotsEnabled} cacheSiteIcons={cacheSiteIcons} publicSite={publicSite} />
+        <Snapshot key={`${bookmark.id}:${bookmark.url}:${snapshotsEnabled}:${previewsEnabled}`} bookmark={bookmark} hostname={hostname} user={user}
+          snapshotsEnabled={snapshotsEnabled} previewsEnabled={previewsEnabled} cacheSiteIcons={cacheSiteIcons} publicSite={publicSite} />
         <div className="bookmark-detail-actions">
           <div className="bookmark-detail-tags" aria-label="标签">
             {bookmark.tags.length ? bookmark.tags.map((tag) => <span className="bookmark-tag" key={tag.id}>#{tag.name}</span>)

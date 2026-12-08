@@ -172,8 +172,7 @@ function Groups({ currentUser, version, onSaved, onMembers }: { currentUser: Use
         <div className="users-group-directory" aria-busy={groups.loading}>
           {groups.data?.groups.map((group) => {
             const limits = group.quotas;
-            const canEdit = (!group.isSystem || !!limits) && (group.manageable ??
-              (currentUser.isOwner || group.permissions.every((permission) => currentUser.permissions?.includes(permission))));
+            const canEdit = group.manageable;
             return <article className="users-group-entry" key={group.id}>
               <div className="users-group-copy">
                 <h3>{group.name} {group.isSystem && <span className="settings-badge">{group.level === undefined ? "系统" : "自动"}</span>}

@@ -206,7 +206,7 @@ test('level four follows group permissions and its permission is hidden outside 
     assert.equal(response.status, 201)
     return (await response.json()).group
   }
-  const editors = await group('Collection collaborators', [unlimitedQuotaPermission])
+  const editors = await group('Collection collaborators', [unlimitedQuotaPermission, 'manage_groups'])
   const managers = await group('Account support', ['manage_users', 'manage_groups'])
   const users = [
     { username: 'editor', groupIds: [editors.id] },
@@ -233,7 +233,29 @@ test('level four follows group permissions and its permission is hidden outside 
   const directory = await (await call('/users/directory?group=group-level-4', 'GET', owner)).json()
   assert.deepEqual(directory.users.map((user: { username: string }) => user.username), ['admin', 'administrator', 'editor'])
   assert.equal(directory.groups.find((entry: { id: string }) => entry.id === 'group-level-4').memberCount, 3)
-  assert.equal((await call('/user-groups/group-level-4', 'PATCH', owner, { permissions: [] })).status, 403)
+  const fourthLevel = '/user-groups/group-level-4'
+  const editableLevelFour = async (cookie: string) => {
+    const { groups } = await (await call('/user-groups', 'GET', cookie)).json()
+    return groups.find((entry: { id: string }) => entry.id === 'group-level-4').manageable
+  }
+  assert.equal(await editableLevelFour(owner), true)
+  assert.equal(await editableLevelFour(administrator), true)
+  assert.equal(await editableLevelFour(editor), false)
+  for (const delegate of [manager, editor]) {
+    assert.equal((await call(fourthLevel, 'PATCH', delegate, { permissions: [] })).status, 403)
+  }
+  const change = await call(fourthLevel, 'PATCH', owner, { permissions: ['edit_bookmark_title'] })
+  assert.equal(change.status, 200)
+  assert.deepEqual((await change.json()).group.permissions, ['edit_bookmark_title', unlimitedQuotaPermission])
+  const progress: LevelProgress = await (await call('/me/level', 'GET', editor)).json()
+  assert.deepEqual(progress.permissionsByLevel?.[4], ['edit_bookmark_title'])
+  assert.deepEqual(progress.quotasByLevel?.[4], { bookmarks: null, comments: null, favorites: null, tags: null })
+  assert.equal((await call('/bookmarks/github', 'PATCH', editor, { title: 'Updated by a level-four member' })).status, 200)
+  const cleared = await call(fourthLevel, 'PATCH', administrator, { permissions: [] })
+  assert.equal(cleared.status, 200)
+  assert.deepEqual((await cleared.json()).group.permissions, [unlimitedQuotaPermission])
+  assert.equal((await call('/bookmarks/github', 'PATCH', editor, { title: 'Permission removed' })).status, 403)
+  assert.equal(await level(editor), 4)
   const groupList = await (await call('/user-groups', 'GET', manager)).json()
   assert.equal(groupList.groups.find((entry: { id: string }) => entry.id === editors.id).manageable, false)
   assert.equal((await call('/user-groups', 'POST', manager, { name: 'Forbidden grant', permissions: [unlimitedQuotaPermission] })).status, 403)

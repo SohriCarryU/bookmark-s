@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createApp, type AppConfig } from './app.js'
 import { createBookmarkSnapshotResolver } from './bookmark-snapshot.js'
+import { createBookmarkPreviewResolver } from './bookmark-preview.js'
 import { createSqliteDatabase } from './sqlite.js'
 
 const config = { adminUsername: 'admin', adminPassword: 'bookmark-s-demo', sessionSecret: 'a-test-secret-that-is-at-least-32-characters', secureCookies: false }
@@ -239,7 +240,10 @@ test('snapshots use the stored public URL, coalesce requests, and are unavailabl
     calls++
     assert.equal(String(endpoint), `https://api.cloudflare.com/client/v4/accounts/${'1'.repeat(32)}/browser-rendering/screenshot`)
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-token')
-    assert.equal(JSON.parse(String(init?.body)).url, 'https://github.com/')
+    const options = JSON.parse(String(init?.body))
+    assert.equal(options.url, 'https://github.com/')
+    assert.equal(options.gotoOptions.waitUntil, 'domcontentloaded')
+    assert.ok(options.waitForTimeout > 0)
     return new Response(image, { headers: { 'Content-Type': 'image/jpeg' } })
   }
   const resolveBookmarkSnapshot = createBookmarkSnapshotResolver('1'.repeat(32), 'test-token', provider)
@@ -260,6 +264,57 @@ test('snapshots use the stored public URL, coalesce requests, and are unavailabl
   assert.equal((await request(path)).status, 401)
   assert.equal((await request(path, 'GET', undefined, owner)).status, 404)
   assert.equal(calls, 1)
+})
+
+test('public bookmark previews use the saved page and follow only allowed sharing images', async t => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64')
+  const calls: string[] = []
+  const resolveBookmarkPreview = createBookmarkPreviewResolver(async (url, { accept }) => {
+    calls.push(url.href)
+    switch (url.href) {
+      case 'https://github.com/team/page?tab=about':
+        assert.match(accept, /text\/html/)
+        return new Response(null, { status: 302, headers: { Location: '/projects/overview' } })
+      case 'https://github.com/projects/overview':
+        return new Response(`<!doctype html><head>
+          <meta property="og:image" content="/restricted">
+          <meta property="og:image" content="https://intranet.local/share.png">
+          <meta name="twitter:image" content="cover.png?size=large&amp;theme=light">
+          </head>`, { headers: { 'Content-Type': 'text/html' } })
+      case 'https://github.com/restricted':
+        return new Response(null, { status: 302, headers: { Location: 'https://localhost/preview.png' } })
+      case 'https://github.com/projects/cover.png?size=large&theme=light':
+        assert.match(accept, /image\/png/)
+        return new Response(png, { headers: { 'Content-Type': 'image/png' } })
+      default:
+        assert.fail(`Unexpected preview request for ${url.href}`)
+    }
+  })
+  const { db, request, login } = setup({ resolveBookmarkPreview })
+  t.after(() => db.close())
+  await db.run("UPDATE bookmarks SET url = ? WHERE id = 'github'", ['https://github.com/team/page?tab=about#details'])
+  const initial = await (await request('/api/bootstrap')).json()
+  assert.equal(initial.bookmarkSnapshotsEnabled, false)
+  assert.equal(initial.bookmarkPreviewsEnabled, true)
+  const path = '/api/bookmarks/github/preview?url=https://irrelevant.example.org/'
+  const responses = await Promise.all([request(path), request(path)])
+  for (const response of responses) {
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'image/png')
+    assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), png)
+  }
+  assert.equal((await request(path)).status, 200)
+  assert.deepEqual(calls, [
+    'https://github.com/team/page?tab=about', 'https://github.com/projects/overview',
+    'https://github.com/restricted', 'https://github.com/projects/cover.png?size=large&theme=light',
+  ])
+  const admin = await login()
+  assert.equal((await request('/api/settings', 'PATCH', { siteMode: 'private' }, admin)).status, 200)
+  assert.equal((await request(path)).status, 401)
+  assert.equal((await request(path, 'GET', undefined, admin)).status, 404)
+  assert.equal(calls.length, 4)
 })
 
 test('admin writes require a signed cookie and same-origin requests', async t => {

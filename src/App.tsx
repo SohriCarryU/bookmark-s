@@ -1617,6 +1617,7 @@ export default function App() {
           hostname={domain(detailBookmark.url)}
           user={data?.user ?? null}
           snapshotsEnabled={!!data?.bookmarkSnapshotsEnabled}
+          previewsEnabled={!!data?.bookmarkPreviewsEnabled}
           cacheSiteIcons={data?.cacheSiteIcons ?? true}
           publicSite={data?.siteMode === "public"}
           onVisit={(event) => visit(detailBookmark, event)}

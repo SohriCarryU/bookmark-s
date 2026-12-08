@@ -1,9 +1,35 @@
 export type BookmarkSnapshotResolver = (url: URL) => Promise<Uint8Array | undefined>
 
-const maxBytes = 512 * 1024
-const cacheEntries = 32
+const maxBytes = 1024 * 1024
+const cacheEntries = 16
 const cacheLifetime = 60 * 60 * 1000
 const missLifetime = 60 * 1000
+
+export function cacheBookmarkImages<T>(load: (url: URL) => Promise<T | undefined>) {
+  const cache = new Map<string, { image?: T; expires: number }>()
+  const pending = new Map<string, Promise<T | undefined>>()
+  return (url: URL): Promise<T | undefined> => {
+    const key = url.href
+    const cached = cache.get(key)
+    if (cached) {
+      cache.delete(key)
+      if (cached.expires > Date.now()) {
+        cache.set(key, cached)
+        return Promise.resolve(cached.image)
+      }
+    }
+    const inFlight = pending.get(key)
+    if (inFlight) return inFlight
+    if (pending.size >= 3) return Promise.resolve(undefined)
+    const request = load(url).catch(() => undefined).then(image => {
+      while (cache.size >= cacheEntries) cache.delete(cache.keys().next().value!)
+      cache.set(key, { image, expires: Date.now() + (image ? cacheLifetime : missLifetime) })
+      return image
+    }).finally(() => pending.delete(key))
+    pending.set(key, request)
+    return request
+  }
+}
 
 async function readJpeg(response: Response, signal: AbortSignal) {
   const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
@@ -48,11 +74,8 @@ export function createBookmarkSnapshotResolver(
 ): BookmarkSnapshotResolver | undefined {
   if (!accountId || !/^[a-f0-9]{32}$/i.test(accountId) || !token?.trim()) return undefined
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/browser-rendering/screenshot`
-  const cache = new Map<string, { image?: Uint8Array; expires: number }>()
-  const pending = new Map<string, Promise<Uint8Array | undefined>>()
-
-  async function capture(url: string) {
-    const signal = AbortSignal.timeout(12_000)
+  return cacheBookmarkImages(async url => {
+    const signal = AbortSignal.timeout(10_000)
     const response = await fetcher(endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -60,29 +83,13 @@ export function createBookmarkSnapshotResolver(
       signal,
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        url,
+        url: url.href,
         viewport: { width: 1200, height: 750, deviceScaleFactor: 1 },
-        gotoOptions: { waitUntil: 'load', timeout: 8000 },
+        gotoOptions: { waitUntil: 'domcontentloaded', timeout: 6500 },
+        waitForTimeout: 750,
         screenshotOptions: { type: 'jpeg', quality: 72 },
       }),
     })
     return readJpeg(response, signal)
-  }
-
-  return async url => {
-    const key = url.href
-    const cached = cache.get(key)
-    if (cached && cached.expires > Date.now()) return cached.image
-    const inFlight = pending.get(key)
-    if (inFlight) return inFlight
-    if (pending.size >= 3) return undefined
-    const request = capture(key).catch(() => undefined).then(image => {
-      cache.delete(key)
-      while (cache.size >= cacheEntries) cache.delete(cache.keys().next().value!)
-      cache.set(key, { image, expires: Date.now() + (image ? cacheLifetime : missLifetime) })
-      return image
-    }).finally(() => pending.delete(key))
-    pending.set(key, request)
-    return request
-  }
+  })
 }

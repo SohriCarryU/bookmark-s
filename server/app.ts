@@ -9,6 +9,7 @@ import { RateLimiter, RateLimitError } from './rate-limit.js'
 import { customSiteIconUrl, publicIconUrl, siteIconCacheVersion, siteIconOrigin } from '../shared/site-icons.js'
 import type { SiteIconResolver } from './site-icons.js'
 import type { BookmarkSnapshotResolver } from './bookmark-snapshot.js'
+import type { BookmarkPreviewResolver } from './bookmark-preview.js'
 import type { WebDavBackupService } from './webdav-backup.js'
 import type { S3BackupService } from './s3-backup.js'
 import { allPermissions, bookmarkEditPermissions, bookmarkFieldPermissions, expandPermissions, permissionKeys, permissionLabels, unlimitedQuotaPermission, type PermissionKey } from '../shared/permissions.js'
@@ -32,6 +33,7 @@ export interface AppConfig {
   /** Runtime-specific public-network transport and a bounded icon cache. */
   resolveSiteIcon?: SiteIconResolver
   resolveBookmarkSnapshot?: BookmarkSnapshotResolver
+  resolveBookmarkPreview?: BookmarkPreviewResolver
   webdav?: WebDavBackupService
   s3?: S3BackupService
 }
@@ -448,6 +450,11 @@ export function createApp(db: Database, config: AppConfig) {
     return actor.isOwner || (group.id !== 'group-admin' && group.permissions.every(permission => hasPermission(actor, permission)))
   }
 
+  function canEditGroup(actor: User, group: UserGroupSummary) {
+    if (group.level === 4) return actor.role === 'admin'
+    return (!group.isSystem || group.level !== undefined) && canManageGroup(actor, group)
+  }
+
   function canAssignGroup(actor: User, group: UserGroupSummary) {
     return group.level === undefined && canManageGroup(actor, group)
   }
@@ -826,6 +833,7 @@ export function createApp(db: Database, config: AppConfig) {
       ...settings,
       canViewContent: true,
       bookmarkSnapshotsEnabled: settings.siteMode === 'public' && !!config.resolveBookmarkSnapshot,
+      bookmarkPreviewsEnabled: settings.siteMode === 'public' && !!config.resolveBookmarkPreview,
       stats: { totalBookmarks: bookmarks.length, totalClicks: bookmarks.reduce((sum, bookmark) => sum + bookmark.clicks, 0), totalCategories: categories.length },
     })
   })
@@ -1428,7 +1436,7 @@ export function createApp(db: Database, config: AppConfig) {
   app.get('/api/user-groups', requirePermission('manage_groups'), async c => {
     const actor = c.get('user')!
     return c.json({ groups: (await listGroups()).filter(group => group.level !== 4 || hasPermission(actor, unlimitedQuotaPermission)).map(group => ({
-      ...publicGroup(group, actor), manageable: canManageGroup(actor, group),
+      ...publicGroup(group, actor), manageable: canEditGroup(actor, group),
     })) })
   })
 
@@ -1462,9 +1470,11 @@ export function createApp(db: Database, config: AppConfig) {
     if (!existing) throw new ApiError('这个用户组不存在', 404)
     const body = await readBody(c)
     if (!Object.keys(body).length || Object.keys(body).some(key => !['name', 'description', 'permissions', 'isDefault', 'quotas'].includes(key))) throw new ApiError('没有可更新的用户组字段')
-    const levelGroup = existing.level !== undefined && existing.level < 4
-    if (existing.isSystem && (!levelGroup || Object.keys(body).some(key => key !== 'permissions' && key !== 'quotas'))) throw new ApiError('此系统用户组配置不可修改', 403)
-    if (!canManageGroup(actor, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
+    const editableQuotas = existing.level !== undefined && existing.level < 4
+    if (existing.isSystem && Object.keys(body).some(key => key !== 'permissions' && !(editableQuotas && key === 'quotas'))) {
+      throw new ApiError('此系统用户组配置不可修改', 403)
+    }
+    if (!canEditGroup(actor, existing)) throw new ApiError('你没有管理此用户组的权限', 403)
     const fields: string[] = []
     const values: unknown[] = []
     const unlimited = hasPermission(actor, unlimitedQuotaPermission)
@@ -1477,13 +1487,14 @@ export function createApp(db: Database, config: AppConfig) {
     if ('description' in body) { fields.push('description = ?'); values.push(stringField(body.description, '用户组说明', 160, false)) }
     if ('permissions' in body) {
       permissions = permissionsField(body.permissions)
-      if (levelGroup && permissions.includes(unlimitedQuotaPermission)) throw new ApiError('0–3 级用户组使用对应等级的额度', 400)
+      if (editableQuotas && permissions.includes(unlimitedQuotaPermission)) throw new ApiError('0–3 级用户组使用对应等级的额度', 400)
+      if (existing.level === 4 && !permissions.includes(unlimitedQuotaPermission)) permissions.push(unlimitedQuotaPermission)
       if (!permissions.every(permission => hasPermission(actor, permission))) throw new ApiError('不能授予当前账号没有的权限', 403)
       fields.push('permissions = ?')
       values.push(JSON.stringify(permissions))
     }
     if ('quotas' in body) {
-      if (!levelGroup || !nextQuotas) throw new ApiError('只有 0–3 级用户组可设置额度', 400)
+      if (!editableQuotas || !nextQuotas) throw new ApiError('只有 0–3 级用户组可设置额度', 400)
       const quotas = body.quotas as Partial<GroupQuotas> | null
       if (!quotas || typeof quotas !== 'object' || Array.isArray(quotas) ||
         !Object.keys(quotas).length || Object.keys(quotas).some(key => !quotaKeys.some(quota => quota === key))) {
@@ -1602,6 +1613,19 @@ export function createApp(db: Database, config: AppConfig) {
     c.header('Content-Type', 'image/jpeg')
     c.header('Cross-Origin-Resource-Policy', 'same-origin')
     return c.body(new Uint8Array(image))
+  })
+
+  app.get('/api/bookmarks/:id/preview', async c => {
+    const bookmark = await visibleBookmark(c)
+    if (c.get('settings').siteMode !== 'public' || !config.resolveBookmarkPreview) return c.body(null, 404)
+    const url = publicIconUrl(bookmark.url)
+    if (!url) return c.body(null, 404)
+    rateLimit(c, 'bookmark-preview', 30, 60)
+    const image = await config.resolveBookmarkPreview(url)
+    if (!image) return c.body(null, 404)
+    c.header('Content-Type', image.contentType)
+    c.header('Cross-Origin-Resource-Policy', 'same-origin')
+    return c.body(new Uint8Array(image.bytes))
   })
 
   app.get('/api/bookmarks/:id/comments', async c => {

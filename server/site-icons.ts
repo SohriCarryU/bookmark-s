@@ -63,7 +63,7 @@ function iconPriority(element: Element): number {
   return rel.includes('icon') ? 0 : rel.some(value => value === 'apple-touch-icon' || value === 'apple-touch-icon-precomposed') ? 1 : -1
 }
 
-function htmlParts(html: string, locations = false): { head?: Element; body?: Element } {
+export function htmlParts(html: string, locations = false): { head?: Element; body?: Element } {
   const document = parse(html, { scriptingEnabled: true, sourceCodeLocationInfo: locations })
   const root = document.childNodes.find(node => isElement(node) && node.tagName === 'html')
   if (!root || !isElement(root)) return {}
@@ -82,12 +82,13 @@ function headComplete(html: string): boolean {
   return activeHtmlElements(parse(html, { scriptingEnabled: true })).some(element => iconPriority(element) >= 0)
 }
 
-async function readBytes(response: Response, html: boolean, signal: AbortSignal): Promise<Uint8Array | undefined> {
+async function readBytes(response: Response, html: boolean, signal: AbortSignal, maxBytes: number,
+  htmlComplete?: (html: string) => boolean): Promise<Uint8Array | undefined> {
   if (!response.body) return undefined
-  if (!html && Number(response.headers.get('content-length')) > MAX_BYTES) { discard(response); return undefined }
+  if (!html && Number(response.headers.get('content-length')) > maxBytes) { discard(response); return undefined }
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
-  const decoder = html ? new TextDecoder() : undefined
+  const decoder = html && htmlComplete ? new TextDecoder() : undefined
   let length = 0
   let text = ''
   let checkedAt = -4096
@@ -98,18 +99,18 @@ async function readBytes(response: Response, html: boolean, signal: AbortSignal)
     while (!signal.aborted) {
       const { done, value } = await reader.read()
       if (done) { ended = true; break }
-      if (!html && length + value.byteLength > MAX_BYTES) return undefined
-      const chunk = value.subarray(0, MAX_BYTES - length)
+      if (!html && length + value.byteLength > maxBytes) return undefined
+      const chunk = value.subarray(0, maxBytes - length)
       if (chunk.byteLength) { chunks.push(chunk); length += chunk.byteLength }
       if (decoder) {
         text += decoder.decode(chunk, { stream: true })
         // Parsing confirms that an apparent closing tag is not inside a script/comment.
         if (length - checkedAt >= 4096) {
           checkedAt = length
-          if (headComplete(text)) break
+          if (htmlComplete?.(text)) break
         }
-        if (length >= MAX_BYTES) break
       }
+      if (html && length >= maxBytes) break
     }
     if (signal.aborted || !length) return undefined
     const bytes = new Uint8Array(length)
@@ -245,7 +246,7 @@ function safeSvg(bytes: Uint8Array): boolean {
   return true
 }
 
-function imageType(bytes: Uint8Array): string | undefined {
+export function rasterImageType(bytes: Uint8Array): string | undefined {
   if (png(bytes)) return 'image/png'
   if (ico(bytes)) return 'image/x-icon'
   if (bytes.length >= 14 && ['GIF87a', 'GIF89a'].includes(ascii(bytes, 0, 6)) && bytes.at(-1) === 0x3b) {
@@ -267,8 +268,54 @@ function imageType(bytes: Uint8Array): string | undefined {
     }
   }
   if (bytes.length >= 24 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes.at(-2) === 0xff && bytes.at(-1) === 0xd9) return 'image/jpeg'
-  if (safeSvg(bytes)) return 'image/svg+xml'
   return undefined
+}
+
+function imageType(bytes: Uint8Array): string | undefined {
+  return rasterImageType(bytes) ?? (safeSvg(bytes) ? 'image/svg+xml' : undefined)
+}
+
+export function createPublicResourceFetcher(fetcher: SiteIconFetcher, options: {
+  maxBytes?: number; htmlComplete?: (html: string) => boolean; imageAccept?: string;
+} = {}) {
+  return async function resource(initial: URL, kind: ResourceKind, timeout: number): Promise<Resource | undefined> {
+    if (timeout < 1) return undefined
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const expired = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => { controller.abort(); resolve(undefined) }, timeout)
+    })
+    const work = async (): Promise<Resource | undefined> => {
+      let url = safeUrl(initial.href)
+      const seen = new Set<string>()
+      for (let redirects = 0; url && redirects <= MAX_REDIRECTS && !controller.signal.aborted; redirects++) {
+        if (seen.has(url.href)) return undefined
+        seen.add(url.href)
+        const accept = kind === 'html' ? HTML_ACCEPT : options.imageAccept ?? IMAGE_ACCEPT
+        const response = await fetcher(url, { signal: controller.signal, accept })
+        if (controller.signal.aborted || response.redirected) { discard(response); return undefined }
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.get('location')
+          discard(response)
+          if (redirects === MAX_REDIRECTS || !location) return undefined
+          url = safeUrl(location, url.href)
+          continue
+        }
+        if (response.status < 200 || response.status >= 300) { discard(response); return undefined }
+        const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+        const declaredHtml = Boolean(type && ['text/html', 'application/xhtml+xml'].includes(type))
+        if (kind === 'html' && type && !declaredHtml) { discard(response); return undefined }
+        const bytes = await readBytes(response, kind === 'html' || (kind === 'root' && declaredHtml), controller.signal,
+          options.maxBytes ?? MAX_BYTES, options.htmlComplete)
+        if (!bytes) return undefined
+        const isHtml = declaredHtml || /^\s*(?:<!doctype\s+html\b|<(?:html|head|meta|link|input)\b)/i.test(new TextDecoder().decode(bytes.subarray(0, 1024)))
+        return { bytes, url, isHtml }
+      }
+      return undefined
+    }
+    try { return await Promise.race([work().catch(() => undefined), expired]) }
+    finally { clearTimeout(timer!); controller.abort() }
+  }
 }
 
 /** Resolves a saved override or discovers an origin's icon; callers must authorize the bookmark first. */
@@ -285,45 +332,9 @@ export function createSiteIconResolver(fetcher: SiteIconFetcher, options: SiteIc
   const cache = new Map<string, CacheEntry>()
   const inFlight = new Map<string, Promise<SiteIcon | undefined>>()
   const queue: { start: () => void; timer?: ReturnType<typeof setTimeout> }[] = []
+  const resource = createPublicResourceFetcher(fetcher, { htmlComplete: headComplete })
   let active = 0
   let cacheBytes = 0
-
-  async function resource(initial: URL, kind: ResourceKind, timeout: number): Promise<Resource | undefined> {
-    if (timeout < 1) return undefined
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const expired = new Promise<undefined>(resolve => {
-      timer = setTimeout(() => { controller.abort(); resolve(undefined) }, timeout)
-    })
-    const work = async (): Promise<Resource | undefined> => {
-      let url = safeUrl(initial.href)
-      const seen = new Set<string>()
-      for (let redirects = 0; url && redirects <= MAX_REDIRECTS && !controller.signal.aborted; redirects++) {
-        if (seen.has(url.href)) return undefined
-        seen.add(url.href)
-        const response = await fetcher(url, { signal: controller.signal, accept: kind === 'html' ? HTML_ACCEPT : IMAGE_ACCEPT })
-        if (controller.signal.aborted || response.redirected) { discard(response); return undefined }
-        if ([301, 302, 303, 307, 308].includes(response.status)) {
-          const location = response.headers.get('location')
-          discard(response)
-          if (redirects === MAX_REDIRECTS || !location) return undefined
-          url = safeUrl(location, url.href)
-          continue
-        }
-        if (response.status < 200 || response.status >= 300) { discard(response); return undefined }
-        const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
-        const declaredHtml = Boolean(type && ['text/html', 'application/xhtml+xml'].includes(type))
-        if (kind === 'html' && type && !declaredHtml) { discard(response); return undefined }
-        const bytes = await readBytes(response, kind === 'html' || (kind === 'root' && declaredHtml), controller.signal)
-        if (!bytes) return undefined
-        const isHtml = declaredHtml || /^\s*(?:<!doctype\s+html\b|<(?:html|head|meta|link|input)\b)/i.test(new TextDecoder().decode(bytes.subarray(0, 1024)))
-        return { bytes, url, isHtml }
-      }
-      return undefined
-    }
-    try { return await Promise.race([work().catch(() => undefined), expired]) }
-    finally { clearTimeout(timer!); controller.abort() }
-  }
 
   async function discover(origin: string | undefined, custom: URL | undefined, allowFallback: boolean, deadline: number): Promise<SiteIcon | undefined> {
     const remaining = () => Math.max(0, deadline - performance.now())

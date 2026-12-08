@@ -7,6 +7,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import { createApp } from './app.js'
 import { createBookmarkSnapshotResolver } from './bookmark-snapshot.js'
+import { createBookmarkPreviewResolver } from './bookmark-preview.js'
 import { createSqliteDatabase } from './sqlite.js'
 import { createClientIpResolver } from './client-ip.js'
 import { createSiteIconResolver } from './site-icons.js'
@@ -34,6 +35,7 @@ mkdirSync(dirname(databasePath), { recursive: true })
 const db = createSqliteDatabase(databasePath)
 const webdav = createWebDavBackupService({ db, sessionSecret, fetcher: createNodeWebDavFetcher() })
 const s3 = createS3BackupService({ db, sessionSecret, fetcher: createNodeS3Fetcher() })
+const fetchPublicResource = createNodeIconFetcher()
 const app = createApp(db, {
   adminUsername: process.env.ADMIN_USERNAME || 'admin',
   adminPassword,
@@ -41,8 +43,9 @@ const app = createApp(db, {
   publicOrigin,
   linuxDo: { clientId: process.env.LINUXDO_CLIENT_ID, clientSecret: process.env.LINUXDO_CLIENT_SECRET },
   resolveBookmarkSnapshot: createBookmarkSnapshotResolver(process.env.CF_SCREENSHOT_ACCOUNT_ID, process.env.CF_SCREENSHOT_API_TOKEN),
+  resolveBookmarkPreview: createBookmarkPreviewResolver(fetchPublicResource),
   secureCookies: process.env.SECURE_COOKIES !== 'false' && (production || process.env.SECURE_COOKIES === 'true'),
-  resolveSiteIcon: createSiteIconResolver(createNodeIconFetcher()),
+  resolveSiteIcon: createSiteIconResolver(fetchPublicResource),
   webdav,
   s3,
   clientIp: c => {

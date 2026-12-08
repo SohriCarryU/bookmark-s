@@ -1,7 +1,8 @@
 import { createApp } from '../server/app.js'
 import { createBookmarkSnapshotResolver } from '../server/bookmark-snapshot.js'
+import { createBookmarkPreviewResolver } from '../server/bookmark-preview.js'
 import { createD1Database, type D1Binding } from '../server/db.js'
-import { createSiteIconResolver } from '../server/site-icons.js'
+import { createSiteIconResolver, type SiteIconFetcher } from '../server/site-icons.js'
 import { createWebDavBackupService } from '../server/webdav-backup.js'
 import { createS3BackupService } from '../server/s3-backup.js'
 import type { S3Fetcher } from '../server/s3-client.js'
@@ -36,6 +37,11 @@ function runtime(env: Env) {
       db, sessionSecret: env.SESSION_SECRET, fetcher: fetchBackup,
     })
     const s3 = createS3BackupService({ db, sessionSecret: env.SESSION_SECRET, fetcher: fetchBackup })
+    // Workers use native public-network fetch. The resolver validates each redirect.
+    const fetchPublicResource: SiteIconFetcher = (url, { signal, accept }) => fetch(url.href, {
+      method: 'GET', redirect: 'manual', credentials: 'omit', signal,
+      headers: { Accept: accept, 'User-Agent': 'bookmark-s/1.0' },
+    })
     cached = {
       env,
       webdav,
@@ -47,13 +53,9 @@ function runtime(env: Env) {
         publicOrigin: env.PUBLIC_URL,
         linuxDo: { clientId: env.LINUXDO_CLIENT_ID, clientSecret: env.LINUXDO_CLIENT_SECRET },
         resolveBookmarkSnapshot: createBookmarkSnapshotResolver(env.CF_SCREENSHOT_ACCOUNT_ID, env.CF_SCREENSHOT_API_TOKEN),
+        resolveBookmarkPreview: createBookmarkPreviewResolver(fetchPublicResource),
         secureCookies: env.SECURE_COOKIES !== 'false',
-        // Workers' native public-network fetch does not use Node's socket/DNS
-        // adapter. Every redirect remains subject to the resolver's URL policy.
-        resolveSiteIcon: createSiteIconResolver((url, { signal, accept }) => fetch(url.href, {
-          method: 'GET', redirect: 'manual', credentials: 'omit', signal,
-          headers: { Accept: accept, 'User-Agent': 'bookmark-s/1.0 (website icons)' },
-        })),
+        resolveSiteIcon: createSiteIconResolver(fetchPublicResource),
         webdav,
         s3,
         // Cloudflare supplies this header; generic API/Node callers never trust it.

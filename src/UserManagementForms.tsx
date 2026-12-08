@@ -231,8 +231,9 @@ export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProp
   const [canFavorite, setCanFavorite] = useState(quotas !== undefined && quotas.favorites !== 0);
   const { busy, error, save } = useAccountAction(onSaved);
   const system = group?.isSystem ?? false;
-  const showUnlimited = group?.level === undefined &&
-    (currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission));
+  const unlimitedLevel = group?.level === 4;
+  const showUnlimited = unlimitedLevel || (group?.level === undefined &&
+    (currentUser.isOwner || currentUser.permissions?.includes(unlimitedQuotaPermission)));
   function setPermission(permission: PermissionKey, checked: boolean) {
     setPermissions((current) => checked ? [...current, permission] : current.filter((item) => item !== permission));
   }
@@ -266,8 +267,9 @@ export function GroupDialog({ group, currentUser, onClose, onSaved }: DialogProp
         <legend>{title}</legend>
         <div className="users-choice-grid">
           {keys.filter((permission) => permission !== unlimitedQuotaPermission || showUnlimited).map((permission) => {
-            const checked = permissions.includes(permission);
-            const disabled = !currentUser.isOwner && !currentUser.permissions?.includes(permission);
+            const fixed = unlimitedLevel && permission === unlimitedQuotaPermission;
+            const checked = fixed || permissions.includes(permission);
+            const disabled = fixed || (!currentUser.isOwner && !currentUser.permissions?.includes(permission));
             if (permission === "add_bookmarks" && quotas) return <Fragment key={permission}>
               <QuotaChoice kind="bookmarks" label={permissionLabels[permission]} value={quotas.bookmarks}
                 checked={checked} disabled={disabled} onChange={(enabled) => setPermission(permission, enabled)} />

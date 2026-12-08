@@ -163,6 +163,40 @@ test('bookmark details display the snapshot and let visitors sign in to join the
   await expect(page.getByRole('link', { name: '查看 GitHub 的详情' })).toBeFocused();
 });
 
+test('bookmark details use a labeled share image when a screenshot fails and keep the placeholder when both fail', async ({ page }) => {
+  let captures = 0;
+  let previews = 0;
+  await page.route('**/api/bootstrap', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), bookmarkSnapshotsEnabled: true, bookmarkPreviewsEnabled: true } });
+  });
+  await page.route('**/api/bookmarks/*/snapshot', (route) => {
+    captures++;
+    return route.fulfill({ status: 404 });
+  });
+  await page.route('**/api/bookmarks/*/preview', (route) => {
+    previews++;
+    if (route.request().url().endsWith('/vercel/preview')) return route.fulfill({ status: 404 });
+    return route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64'),
+    });
+  });
+  await page.goto('/');
+  const card = page.locator('.bookmark-card').filter({ has: page.getByRole('heading', { name: 'GitHub', exact: true }) });
+  await card.locator('.card-top').click();
+  const detail = page.getByRole('dialog', { name: 'GitHub', exact: true });
+  await expect(detail.getByRole('img', { name: 'GitHub 的分享封面' })).toBeVisible();
+  await expect(detail.getByText('网页分享封面', { exact: true })).toBeVisible();
+  expect([captures, previews]).toEqual([1, 1]);
+
+  await detail.getByRole('button', { name: '关闭弹窗' }).click();
+  await expect(detail).toBeHidden();
+  await page.getByRole('link', { name: '查看 Vercel 的详情' }).click();
+  await expect(page.getByRole('dialog', { name: 'Vercel', exact: true }).getByText('暂无网页快照')).toBeVisible();
+  expect([captures, previews]).toEqual([2, 2]);
+});
+
 test('the level page displays the configured permission matrix and refreshes progress', async ({ page, context, baseURL }) => {
   await context.addCookies(fixtureCookies(baseURL));
   let progress = { level: 0, approvedSites: 2, commentLikes: 1, favoriteCount: 9 };
@@ -249,6 +283,34 @@ test('the administrator sees the highlighted level four column and assigns permi
     await expect(editor).toHaveCount(0);
   } finally {
     expect((await page.request.delete(`/api/user-groups/${group.id}`)).ok()).toBeTruthy();
+  }
+});
+
+test('administrators can edit level four permissions and see them in the level table', async ({ page, context, baseURL }) => {
+  await context.addCookies(fixtureCookies(baseURL));
+  const path = '/api/user-groups/group-level-4';
+  const { groups } = await (await page.request.get('/api/user-groups')).json();
+  const { permissions } = groups.find((group: { id: string }) => group.id === 'group-level-4');
+  try {
+    await page.goto('/?view=users');
+    await page.getByRole('button', { name: '用户组与权限', exact: true }).click();
+    await page.getByRole('button', { name: '编辑 4 级', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '编辑 4 级', exact: true });
+    const quota = dialog.getByRole('checkbox', { name: '4 级 · 使用额度不限', exact: true });
+    await expect(quota).toBeChecked();
+    await expect(quota).toBeDisabled();
+    await dialog.getByRole('checkbox', { name: '编辑书签网址', exact: true }).check();
+    const saving = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'PATCH');
+    await dialog.getByRole('button', { name: '保存用户组', exact: true }).click();
+    expect((await saving).ok()).toBe(true);
+    await expect(dialog).toBeHidden();
+
+    await page.getByRole('button', { name: /等级与权限/ }).click();
+    const table = page.getByRole('table', { name: '各等级权限' });
+    await expect(table.getByRole('row', { name: /^编辑书签网址/ }).getByRole('cell').last()).toHaveText('开启');
+    await expect(table.getByRole('row', { name: /^发表评论/ }).getByRole('cell').last()).toHaveText('不限');
+  } finally {
+    expect((await page.request.patch(path, { data: { permissions } })).ok()).toBe(true);
   }
 });
 

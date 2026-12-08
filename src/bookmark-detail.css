@@ -14,7 +14,7 @@
   border-radius: 13px;
   background: linear-gradient(145deg, #f7f9f2, #eaf0e2);
 }
-.bookmark-detail-snapshot img {
+.bookmark-detail-snapshot > img {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -23,7 +23,17 @@
   object-position: top;
   visibility: hidden;
 }
-.bookmark-detail-snapshot img.is-ready { visibility: visible; }
+.bookmark-detail-snapshot > img.is-ready { visibility: visible; }
+.bookmark-detail-preview-label {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #273124e8;
+  color: #fff;
+  font-size: 12px;
+}
 .bookmark-detail-placeholder {
   display: grid;
   justify-items: center;
